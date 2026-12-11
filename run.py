@@ -19,6 +19,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from engine import Candle, Engine, Settings
+from cards import Cards, tg
 
 SYMBOL = "XAUUSD"
 # timeframe -> minutes. Every timeframe is built from the same 5m candles, so one data request per run is enough.
@@ -168,11 +169,10 @@ def message(tf, ev):
     side = "BUY" if ev.d == 1 else "SELL"
     up = ev.d == 1
     if ev.what == "confirmed":
-        return (f"🔄 Counter-trade {side} confirmed · {tf} · {hhmm(ev.close_t)}\n"
-                f"The {'low' if up else 'high'} was confirmed (IDM taken), the IDM move reached X {fmt(ev.entry)}, price corrected "
-                f"without breaking the {'low' if up else 'high'}, and a candle body just closed {'above' if up else 'below'} X. "
-                f"Price is reluctant to go {'down' if up else 'up'}.\n"
-                f"Now watching for a {'bullish' if up else 'bearish'} OB or order flow (1:2), valid until the next DB / DF.")
+        return (f"🔄 {tf} counter-trade {side} confirmed · {hhmm(ev.close_t)}\n"
+                f"After the IDM, price corrected and a body closed {'above' if up else 'below'} X {fmt(ev.entry)}: "
+                f"price is reluctant to go {'down' if up else 'up'}.\n"
+                f"Counter {side.lower()}s (1:2) are allowed until the next DB / DF. I'll send the setups.")
     dot = "🟢" if up else "🔴"
     kind = "OB" if ev.kind == "order block" else "order flow"
     head = {"entry": f"{dot} {side} · {tf} {kind} · ENTRY NOW",
@@ -372,12 +372,27 @@ def answer_messages(state, view):
         send(reply(m["text"].strip(), view))
 
 
-def push_answers(view):
-    """Send the latest answers to the instant-reply helper (Cloudflare Worker), if one is set up."""
+def helper(path, payload=None):
+    """Talk to the reply helper (Cloudflare Worker). Returns its JSON answer, or None."""
+    url, key = os.environ.get("WORKER_URL"), os.environ.get("WORKER_KEY")
+    if not url or not key:
+        return None
+    body = json.dumps(payload or {}).encode()
+    try:
+        return http_json(url.rstrip("/") + path, headers={"Content-Type": "application/json", "X-Key": key,
+                                                         "User-Agent": "precision-room-bot"}, data=body)
+    except Exception as e:   # never let the reply helper stop the alerts
+        print(f"reply helper {path} failed:", e)
+        return None
+
+
+def push_answers(view, cards=None, keep=None):
+    """Send the latest answers (and the setup cards) to the instant-reply helper, if one is set up."""
     url, key = os.environ.get("WORKER_URL"), os.environ.get("WORKER_KEY")
     if not url or not key or os.environ.get("DRY_RUN"):
         return
-    body = json.dumps({"t": view["t"], "answers": build_answers(view)}).encode()
+    body = json.dumps({"t": view["t"], "price": view["price"], "answers": build_answers(view),
+                       "cards": cards.for_helper() if cards else {}, "keep": keep or {}}).encode()
     try:
         http_json(url.rstrip("/") + "/update", headers={"Content-Type": "application/json", "X-Key": key,
                                                       "User-Agent": "precision-room-bot"}, data=body)
@@ -386,12 +401,7 @@ def push_answers(view):
 
 
 def send(text):
-    if os.environ.get("DRY_RUN"):
-        print("---\n" + text)
-        return
-    url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/sendMessage"
-    data = urllib.parse.urlencode({"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text}).encode()
-    http_json(url, data=data)
+    tg("sendMessage", text=text)
 
 
 def load_env(path=".env"):
@@ -421,6 +431,17 @@ def main():
             json.dump(state, f)
         print("no new candle; messages answered")
         return
+    # what was already sent lives with the reply helper too, so a repeated or overlapping run never sends twice
+    remote = helper("/state") if not os.environ.get("DRY_RUN") else None
+    keep = (remote or {}).get("keep") or {}
+    if keep.get("rev", -1) >= state.get("rev", -1):
+        state["cards"] = keep.get("cards", state.get("cards", {}))
+        state["ct_sent"] = keep.get("ct_sent", state.get("ct_sent", []))
+    for tf, v in (keep.get("seen") or {}).items():
+        state[tf] = max(state.get(tf, 0), v)
+    cards = Cards(state.get("cards", {}), why_lines, plan_line)
+    cards.apply_user((remote or {}).get("user"))
+    ct_sent = state.get("ct_sent", [])
     c5 = fetch_5m(week_start(2))
     # the server wakes up just after each 5m candle closes; if the data source hasn't published it yet, wait a little
     expected = int(time.time() * 1000) // 300000 * 300000
@@ -458,16 +479,29 @@ def main():
             if ev.what.startswith("early") and not ev.counter:
                 continue
             if ev.close_t > seen:
-                send(message(tf, ev))
-                sent += 1
+                if ev.kind == "counter-trade":
+                    k = f"{tf}|{ev.d}|{ev.entry:.2f}"
+                    if k not in ct_sent:
+                        ct_sent.append(k)
+                        send(message(tf, ev))
+                        sent += 1
+                else:
+                    cards.on_event(tf, ev)
         state[tf] = max(last_close, seen)
         print(f"{tf}: {len(candles)} candles, last closed {datetime.fromtimestamp(last_close/1000, IST):%d %b %H:%M IST}, "
               f"structure {eng.status()['trend']}, {len(events)} events in history")
     if c5:
+        cards.track(c5)
+        cards.prune(c5[-1].t + 300000)
+        state["cards"], state["ct_sent"] = cards.cards, ct_sent[-50:]
+        state["rev"] = state.get("rev", 0) + 1
+        sent += cards.sent
         state.pop("snapshot", None)
         state["view"] = build_view(engines, c5[-1].c, c5[-1].t + 300000)
         answer_messages(state, state["view"])
-        push_answers(state["view"])
+        keep = {"rev": state["rev"], "cards": state["cards"], "ct_sent": state["ct_sent"],
+                "seen": {tf: state[tf] for tf in TIMEFRAMES if tf in state}}
+        push_answers(state["view"], cards, keep)
     with open(state_file, "w") as f:
         json.dump(state, f)
     print(f"sent {sent}")

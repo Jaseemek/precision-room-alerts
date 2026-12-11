@@ -1,7 +1,7 @@
 // Precision Room instant replies (Cloudflare Worker, free plan).
 // Telegram sends each message here the moment you send it; the reply comes from the answers the
 // GitHub bot uploads after every 5-minute candle close (same rules, same numbers).
-// Secrets (set with `wrangler secret put`): WORKER_KEY, TG_SECRET, CHAT_ID.
+// Secrets (set with `wrangler secret put`): WORKER_KEY, TG_SECRET, CHAT_ID, TELEGRAM_TOKEN (to update the buttons).
 
 function parse(text) {
   const t = text.toLowerCase().trim();
@@ -33,6 +33,119 @@ function reply(text, answers) {
   return out;
 }
 
+// ───────────── Setup cards: taps, "I'm in", "how's my trade" ─────────────
+const fmt = (p) => p.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const OPEN = ["ready", "entry"];
+const RE_IN = /\b(i'?m|i am|am|we'?re|got) in\b|\bin (the|this|that|a) trade\b|\bentered\b|\btook (it|the trade|this|that|the entry)\b|\bi'?m (long|short)\b/;
+const RE_OUT = /\b(i'?m|i am|am) out\b|\bclosed (it|the trade|my trade)\b|\bexited\b|\bout of (the|this|my) trade\b/;
+const RE_MINE = /\bmy (trade|position)s?\b|how('?s| is| are) (my|the) trades?\b|\btrade status\b|\bin (profit|loss)\b/;
+
+function kb(c, user) {
+  const why = { text: "❓ Why", callback_data: `why|${c.id}` };
+  if (!OPEN.includes(c.stage) || user === "skip") return { inline_keyboard: [[why]] };
+  if (user === "in") return { inline_keyboard: [[{ text: "🚪 I'm out", callback_data: `out|${c.id}` }, why]] };
+  return { inline_keyboard: [[{ text: "✅ I'm in", callback_data: `in|${c.id}` }, { text: "🙈 Skip", callback_data: `skip|${c.id}` }, why]] };
+}
+
+async function tgCall(env, method, params) {
+  if (!env.TELEGRAM_TOKEN) return null;
+  const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_TOKEN}/${method}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(params) });
+  return r.json().catch(() => null);
+}
+
+function inText(c) {
+  return `Got it ✅ I'm tracking your ${c.label}.\nEntry ${fmt(c.entry)} · SL ${fmt(c.sl)} · TP ${fmt(c.tp)}\n` +
+    (c.stage === "ready" ? `Price hasn't reached the entry yet; I'll tell you when it does, then at halfway, TP and SL.`
+                         : `I'll message you at halfway, TP and SL.`);
+}
+
+function moveText(c, price) {
+  const diff = c.d * (price - c.entry);
+  const toTp = c.d * (c.tp - price);
+  const r = Math.abs(c.entry - c.sl) || 1;
+  if (c.stage === "ready") return `⏳ ${c.label}: waiting for the entry ${fmt(c.entry)} (price ${fmt(price)}).`;
+  const sign = diff >= 0 ? "+" : "−";
+  return `${diff >= 0 ? "🟢" : "🔴"} ${c.label}: price ${fmt(price)}, ${sign}${fmt(Math.abs(diff))} from entry (${sign}${(Math.abs(diff) / r).toFixed(1)}R). ` +
+    `${fmt(Math.max(toTp, 0))} to TP ${fmt(c.tp)} · SL ${fmt(c.sl)}.`;
+}
+
+function pick(cards, text) {
+  const t = text.toLowerCase();
+  const pats = [["4H", /\b4\s?h|four hour/], ["1H", /\b1\s?h|(?<!4 )\bhour/], ["15m", /\b15/], ["5m", /(?<!1)\b5\s?m|five/]];
+  const tf = (pats.find(([, p]) => p.test(t)) || [])[0];
+  const side = /\b(buy|long)/.test(t) ? 1 : /\b(sell|short)/.test(t) ? -1 : 0;
+  return Object.entries(cards).map(([id, c]) => ({ id, ...c }))
+    .filter((c) => OPEN.includes(c.stage) && (!tf || c.tf === tf) && (!side || c.d === side))
+    .sort((a, b) => b.created - a.created);
+}
+
+async function cardMessage(text, data, user, env) {
+  const t = text.toLowerCase();
+  const cards = data.cards || {};
+  const mine = Object.entries(cards).map(([id, c]) => ({ id, ...c })).filter((c) => user[c.id] === "in" && OPEN.includes(c.stage));
+  if (RE_OUT.test(t)) {
+    if (!mine.length) return { text: "You're not in any trade I'm tracking." };
+    for (const c of mine) {
+      user[c.id] = "out";
+      if (c.mid) await tgCall(env, "editMessageReplyMarkup", { chat_id: env.CHAT_ID, message_id: c.mid, reply_markup: kb(c, "out") });
+    }
+    await env.KV.put("user", JSON.stringify(user));
+    return { text: `OK, I stopped tracking ${mine.map((c) => c.label).join(" and ")}.` };
+  }
+  if (RE_IN.test(t)) {
+    const open = pick(cards, text).filter((c) => user[c.id] !== "in");
+    if (!open.length) {
+      return { text: mine.length ? `You're already in: ${mine.map((c) => c.label).join(", ")}. Ask "how's my trade?" anytime.`
+        : "I don't have an open setup right now. When the next one comes, tap ✅ I'm in under it and I'll track it for you." };
+    }
+    if (open.length > 1) {
+      return { text: "Which one are you in?", reply_markup: { inline_keyboard: open.slice(0, 6).map((c) => [
+        { text: `${c.label} · entry ${fmt(c.entry)}`, callback_data: `in|${c.id}` }]) } };
+    }
+    const c = open[0];
+    user[c.id] = "in";
+    await env.KV.put("user", JSON.stringify(user));
+    if (c.mid) await tgCall(env, "editMessageReplyMarkup", { chat_id: env.CHAT_ID, message_id: c.mid, reply_markup: kb(c, "in") });
+    return { text: inText(c) };
+  }
+  if (RE_MINE.test(t)) {
+    if (!mine.length) return { text: "You're not in any trade I'm tracking. Tap ✅ I'm in under a setup and I'll follow it with you." };
+    return { text: mine.map((c) => moveText(c, data.price)).join("\n") + `\n(last 5m close ${new Date(data.t).toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" })})` };
+  }
+  return null;
+}
+
+async function onTap(q, env) {
+  const [act, id] = String(q.data || "").split("|");
+  const data = JSON.parse((await env.KV.get("answers")) || "{}");
+  const c0 = (data.cards || {})[id];
+  if (!c0) {
+    await tgCall(env, "answerCallbackQuery", { callback_query_id: q.id, text: "This setup is no longer tracked." });
+    return null;
+  }
+  const c = { id, ...c0 };
+  const user = JSON.parse((await env.KV.get("user")) || "{}");
+  const chat_id = q.message.chat.id;
+  const under = { message_id: q.message.message_id, allow_sending_without_reply: true };
+  if (act === "why") {
+    await tgCall(env, "answerCallbackQuery", { callback_query_id: q.id });
+    return { method: "sendMessage", chat_id, text: c.why_text || "No details stored.", reply_parameters: under };
+  }
+  if (act === "in" || act === "out" || act === "skip") {
+    user[id] = act;
+    await env.KV.put("user", JSON.stringify(user));
+    const toast = { in: "✅ Tracking it", out: "Stopped tracking", skip: "Skipped 👍" }[act];
+    await tgCall(env, "answerCallbackQuery", { callback_query_id: q.id, text: toast });
+    if (c.mid) await tgCall(env, "editMessageReplyMarkup", { chat_id, message_id: c.mid, reply_markup: kb(c, act) });
+    if (act === "in") return { method: "sendMessage", chat_id, text: inText(c), reply_parameters: { message_id: c.mid || q.message.message_id, allow_sending_without_reply: true } };
+    if (act === "out") return { method: "sendMessage", chat_id, text: `OK, I stopped tracking your ${c.label}.` };
+    return null;
+  }
+  await tgCall(env, "answerCallbackQuery", { callback_query_id: q.id });
+  return null;
+}
+
 export default {
   async fetch(req, env) {
     const path = new URL(req.url).pathname;
@@ -42,14 +155,30 @@ export default {
       await env.KV.put("answers", await req.text());
       return Response.json({ ok: true });
     }
+    if (path === "/state") {
+      // the alert run reads back what it sent before, plus your taps (in / out / skip)
+      if (req.headers.get("X-Key") !== env.WORKER_KEY) return new Response("forbidden", { status: 403 });
+      const data = JSON.parse((await env.KV.get("answers")) || "{}");
+      const user = JSON.parse((await env.KV.get("user")) || "{}");
+      return Response.json({ keep: data.keep || {}, user });
+    }
     if (path === "/telegram") {
       if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.TG_SECRET) return new Response("forbidden", { status: 403 });
       const u = await req.json();
+      if (u.callback_query) {
+        const q = u.callback_query;
+        if (!q.message || String(q.message.chat.id) !== String(env.CHAT_ID)) return new Response("ok");
+        const out = await onTap(q, env);
+        return out ? Response.json(out) : new Response("ok");
+      }
       const m = u.message;
       if (!m || !m.text || String(m.chat.id) !== String(env.CHAT_ID) || m.text.trim() === "/start") return new Response("ok");
       const data = JSON.parse((await env.KV.get("answers")) || "null");
-      const text = data ? reply(m.text, data.answers) : "I'm warming up. Ask me again after the next 5-minute candle closes.";
-      return Response.json({ method: "sendMessage", chat_id: m.chat.id, text });
+      if (!data) return Response.json({ method: "sendMessage", chat_id: m.chat.id, text: "I'm warming up. Ask me again after the next 5-minute candle closes." });
+      const user = JSON.parse((await env.KV.get("user")) || "{}");
+      const card = await cardMessage(m.text, data, user, env);
+      if (card) return Response.json({ method: "sendMessage", chat_id: m.chat.id, ...card });
+      return Response.json({ method: "sendMessage", chat_id: m.chat.id, text: reply(m.text, data.answers) });
     }
     return new Response("ok");
   },
