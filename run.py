@@ -261,12 +261,12 @@ def answer(intent, tf, side, view):
     if intent == "price":
         return price
     if intent == "about":
-        return ("Yes. I message you by myself, no need to ask. After every 5m candle close I check 1H, 15m and 5m, and I send:\n"
+        return ("Yes. I stay quiet and only message you when there's a trade setup. I check 1H, 15m and 5m silently at every 5m close, and I message only for:\n"
                 "• 🟢/🔴 a setup that is ready (every rule met) and when price reaches its entry\n"
                 "• 🔄 a counter-trade confirmation\n"
                 "• ⚡ early counter-trend setups (before the 15m break)\n"
                 f"Each alert says why, rule by rule. Last check: {hhmm(view['t'])}, gold {fmt(view['price'])}. "
-                "Quiet means nothing valid yet.")
+                "No setup, no message. Ask me anytime and I'll reply.")
     if intent in ("structure", "levels"):
         return "\n\n".join(_structure_text(x, V[x]) for x in tfs)
     if intent == "counter":
