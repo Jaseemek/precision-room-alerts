@@ -1,0 +1,8 @@
+name = "precision-room-chat"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "KV"
+id = "KV_ID"

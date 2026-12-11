@@ -85,118 +85,210 @@ def hhmm(ms):
     return datetime.fromtimestamp(ms / 1000, IST).strftime("%H:%M")
 
 
-# ───────────── Alerts: short, 3 lines ─────────────
-def message(tf, ev):
-    side = "BUY" if ev.d == 1 else "SELL"
-    dot = "🟢" if ev.d == 1 else "🔴"
-    kind = "OB" if ev.kind == "order block" else "order flow"
-    if ev.what == "confirmed":
-        return (f"🔄 Counter {side} confirmed · {tf}\n"
-                f"Closed {'above' if ev.d == 1 else 'below'} {fmt(ev.entry)}. Watching for a {side.lower()} OB / order flow.\n"
-                f"{hhmm(ev.close_t)}")
-    rr = 2 if ev.counter else 3
-    head = {"entry": f"{dot} {side} · {tf} {kind} · ENTRY",
-            "ready": f"{dot} {side} · {tf} {kind} · ready",
-            "early entry": f"⚡ EARLY {side} · {tf} {kind} · price at entry",
-            "early ready": f"⚡ EARLY {side} · {tf} {kind} · valid"}[ev.what]
-    if ev.counter:
-        head += " (counter)"
-    tail = {"entry": "Price at entry", "ready": "Waiting for price",
-            "early entry": "15m not broken yet", "early ready": "15m not broken yet"}[ev.what]
-    return f"{head}\n{fmt(ev.entry)} · SL {fmt(ev.sl)} · TP {fmt(ev.tp)} (1:{rr})\n{tail} · {hhmm(ev.close_t)}"
+TF_ORDER = ("1H", "15m", "5m")
 
 
-# ───────────── Chat: answer only what was asked ─────────────
-def build_view(engines, price, close_t):
-    return {"price": price, "t": close_t, "tfs": {tf: engines[tf].status() for tf in ("1H", "15m", "5m") if tf in engines}}
-
-
-def _trend_word(st):
-    return ("bullish" if st["trend"] == "bullish" else "bearish") + ("" if st["confirmed"] else " (not confirmed)")
-
-
-def _setup_lines(tf, st, side=None):
+# ───────────── Why a setup is valid, in the rulebook's words ─────────────
+def why_lines(tf, kind, d, counter, w):
+    w = w or {}
+    up = d == 1
+    side = "buy" if up else "sell"
     out = []
-    for z in st["setups"]:
-        if side and z["d"] != side:
-            continue
-        s = "Buy" if z["d"] == 1 else "Sell"
-        k = "OB" if z["kind"] == "order block" else "order flow"
-        if z["stage"] == "valid":
-            note = "" if z["htfOk"] else " · early, 15m not broken"
-            ct = " counter" if z["counter"] else ""
-            out.append(f"{tf} {s}{ct} {k}: {fmt(z['entry'])} · SL {fmt(z['sl'])} · TP {fmt(z['tp'])}{note}")
+    if counter and w.get("ct_x") is not None:
+        out.append(f"✓ Counter-trade {side.upper()} confirmed: a body closed {'above' if up else 'below'} X {fmt(w['ct_x'])} (rule 8), so a counter {side} is allowed (1:2)")
+    else:
+        out.append(f"✓ {tf} structure is {'bullish' if up else 'bearish'}: trading with the trend (1:3)")
+    if kind == "order block" and "zone_hi" in w:
+        out.append(f"✓ OB candle {hhmm(w['ob_t'])}: took the previous candle's {'low' if up else 'high'} and did not close beyond it; "
+                   f"the next body closed {'above' if up else 'below'} it → OB {fmt(w['zone_lo'])}–{fmt(w['zone_hi'])}")
+        out.append(f"✓ BOS: impulse, correction, then a body close {'above' if up else 'below'} {fmt(w['bos'])}")
+        out.append(f"✓ IDM taken: price traded {'below' if up else 'above'} {fmt(w['idm'])}, the correction {'low' if up else 'high'} that made the BOS")
+        if w.get("idm_inside"):
+            out.append("• The IDM is inside the OB, so the entry moves to the IDM (better price)")
+    elif kind == "order flow" and "b" in w:
+        out.append(f"✓ Order flow: {'low' if up else 'high'} A {fmt(w['a'])} made {'high' if up else 'low'} B {fmt(w['b'])}; "
+                   f"pullback to C {fmt(w['c'])} held {'above' if up else 'below'} A; then a body closed {'above' if up else 'below'} B")
+    if tf in HTF_FOR:
+        if w.get("htfOk", True):
+            out.append(f"✓ {HTF_FOR[tf]} broke in the same direction")
         else:
-            out.append(f"{tf} {s} {k} forming {fmt(z['bot'])}–{fmt(z['top'])}")
+            out.append(f"✗ {HTF_FOR[tf]} has not broken yet: early / aggressive only")
     return out
 
 
-def _levels(tf, st):
+def plan_line(d, entry, sl, tp, counter, kind):
+    where = "at B, the retest" if kind == "order flow" else "OB mitigation"
+    return (f"Entry {fmt(entry)} ({where}) · SL {fmt(sl)} ({'below' if d == 1 else 'above'} "
+            f"{'C' if kind == 'order flow' else 'the OB'}) · TP {fmt(tp)} (1:{2 if counter else 3})")
+
+
+# ───────────── Alerts ─────────────
+def message(tf, ev):
+    side = "BUY" if ev.d == 1 else "SELL"
+    up = ev.d == 1
+    if ev.what == "confirmed":
+        return (f"🔄 Counter-trade {side} confirmed · {tf} · {hhmm(ev.close_t)}\n"
+                f"The {'low' if up else 'high'} was confirmed (IDM taken), the IDM move reached X {fmt(ev.entry)}, price corrected "
+                f"without breaking the {'low' if up else 'high'}, and a candle body just closed {'above' if up else 'below'} X. "
+                f"Price is reluctant to go {'down' if up else 'up'}.\n"
+                f"Now watching for a {'bullish' if up else 'bearish'} OB or order flow (1:2), valid until the next DB / DF.")
+    dot = "🟢" if up else "🔴"
+    kind = "OB" if ev.kind == "order block" else "order flow"
+    head = {"entry": f"{dot} {side} · {tf} {kind} · ENTRY NOW",
+            "ready": f"{dot} {side} · {tf} {kind} · ready, wait for price",
+            "early entry": f"⚡ EARLY {side} · {tf} {kind} · price at entry",
+            "early ready": f"⚡ EARLY {side} · {tf} {kind} · valid"}[ev.what]
+    if ev.counter:
+        head += " (counter-trend)"
+    lines = [f"{head} · {hhmm(ev.close_t)}", plan_line(ev.d, ev.entry, ev.sl, ev.tp, ev.counter, ev.kind), "", "Why:"]
+    lines += why_lines(tf, ev.kind, ev.d, ev.counter, ev.why)
+    return "\n".join(lines)
+
+
+# ───────────── Chat: understand the question, answer from the latest reading ─────────────
+def build_view(engines, price, close_t):
+    return {"price": price, "t": close_t, "tfs": {tf: engines[tf].status() for tf in TF_ORDER if tf in engines}}
+
+
+def parse(text):
+    t = text.lower().strip()
+    pats = (("1H", r"\b1\s?h|hour|\b60\b"), ("15m", r"\b15"), ("5m", r"(?<!1)\b5\s?m|(?<!\d)5\s?min|five"))
+    tfs = [tf for tf, p in pats if re.search(p, t)]
+    side = "buy" if re.search(r"\b(buy|long|bull)", t) else "sell" if re.search(r"\b(sell|short|bear)", t) else "any"
+    if re.fullmatch(r"\W*(thanks?( you)?|thx|ok(ay)?|great|nice|cool|got it)\W*", t):
+        intent = "thanks"
+    elif t in ("/help", "help", "?") or "what can you" in t:
+        intent = "help"
+    elif re.search(r"\b(why|explain|reason|valid\?)", t):
+        intent = "why"
+    elif re.search(r"full|status|everything|overview|all tf", t):
+        intent = "full"
+    elif re.search(r"setup|trade|entry|enter|opportunit|signal|zone|\bob\b|order ?block|order ?flow", t) or side != "any":
+        intent = "setups"
+    elif "counter" in t:
+        intent = "counter"
+    elif re.search(r"\bidm\b|\bdf\b|\bdb\b|level|liquidity", t):
+        intent = "levels"
+    elif re.search(r"price|where is", t):
+        intent = "price"
+    elif tfs or re.search(r"trend|bias|structure|direction|scenario|market|doing|going|view|plan", t):
+        intent = "structure"
+    else:
+        intent = "summary"
+    return intent, tfs, side
+
+
+def _structure_text(tf, st):
     bull = st["trend"] == "bullish"
-    parts = []
+    hl, lh = ("high", "low") if bull else ("low", "high")
+    below, above = ("below", "above") if bull else ("above", "below")
+    out = [f"{tf} is {'BULLISH' if bull else 'BEARISH'}."]
     if st["ext"] is not None:
-        parts.append(f"{'high' if bull else 'low'} {fmt(st['ext'])}")
-    if st["rec"] is not None:
-        parts.append(f"IDM {fmt(st['rec'])}")
+        if st["confirmed"]:
+            out.append(f"The {hl} {fmt(st['ext'])} is confirmed (IDM taken). A body close {above} it is the next DB.")
+        else:
+            idm = f" It is confirmed when price trades {below} the IDM {fmt(st['rec'])}." if st["rec"] is not None else ""
+            out.append(f"Candidate {hl} {fmt(st['ext'])}.{idm}")
     if st["prot"] is not None:
-        parts.append(f"DF {fmt(st['prot'])}")
-    return f"{tf} {_trend_word(st)}: " + " · ".join(parts)
+        out.append(f"DF (flip to {'bearish' if bull else 'bullish'}) if a candle closes {below} {fmt(st['prot'])}.")
+    c = _counter_text(tf, st)
+    if c:
+        out.append(c.split(": ", 1)[1][0].upper() + c.split(": ", 1)[1][1:])
+    return " ".join(out)
 
 
-def _counter(tf, st):
+def _counter_text(tf, st):
     bull = st["trend"] == "bullish"
     if st["ctPhase"] == 3 and st["ctDir"]:
-        return f"{tf}: counter {'BUY' if st['ctDir'] == 1 else 'SELL'} confirmed"
+        s = "BUY" if st["ctDir"] == 1 else "SELL"
+        return f"{tf}: counter-trade {s} is confirmed, so counter {s.lower()}s are allowed (1:2) until the next DB / DF."
     if st["ctPhase"] in (1, 2) and st["ctX"] is not None:
-        return f"{tf}: IDM taken, counter if a candle closes {'below' if bull else 'above'} {fmt(st['ctX'])}"
-    return f"{tf}: no counter-trade"
+        return (f"{tf}: IDM taken. If a candle body closes {'below' if bull else 'above'} X {fmt(st['ctX'])}, "
+                f"a counter-trade {'SELL' if bull else 'BUY'} is confirmed.")
+    return ""
+
+
+def _setups(tf, st, side, with_why):
+    out = []
+    for z in st["setups"]:
+        if side != "any" and z["d"] != (1 if side == "buy" else -1):
+            continue
+        s = "BUY" if z["d"] == 1 else "SELL"
+        k = "OB" if z["kind"] == "order block" else "order flow"
+        if z["stage"] == "valid":
+            ct = " (counter-trend)" if z["counter"] else ""
+            early = "" if z["htfOk"] else " · early, 15m not broken"
+            block = [f"{'🟢' if z['d'] == 1 else '🔴'} {tf} {s} {k}{ct}{early}",
+                     plan_line(z["d"], z["entry"], z["sl"], z["tp"], z["counter"], z["kind"])]
+            if with_why:
+                block += why_lines(tf, z["kind"], z["d"], z["counter"], dict(z.get("why") or {}, htfOk=z["htfOk"]))
+            out.append("\n".join(block))
+        else:
+            need = "waiting for BOS + IDM" if z["kind"] == "order block" else "waiting for the break of B"
+            out.append(f"⏳ {tf} {s} {k} forming at {fmt(z['bot'])}–{fmt(z['top'])} ({need})")
+    return out
+
+
+def answer(intent, tf, side, view):
+    """tf: one timeframe or 'all'."""
+    V = view["tfs"]
+    tfs = list(V) if tf == "all" else [tf]
+    price = f"Gold {fmt(view['price'])} · last close {hhmm(view['t'])}"
+    if intent == "thanks":
+        return "👍"
+    if intent == "help":
+        return ("Ask me anything about the chart, for example:\n• what's the scenario on 15m?\n• any buy setup?\n"
+                "• why is this setup valid?\n• IDM / DF levels?\n• counter-trade?\n• price?\n"
+                "I also alert you by myself when a setup is ready or price reaches the entry.")
+    if intent == "price":
+        return price
+    if intent in ("structure", "levels"):
+        return "\n\n".join(_structure_text(x, V[x]) for x in tfs)
+    if intent == "counter":
+        return "\n".join(_counter_text(x, V[x]) or f"{x}: no counter-trade in play." for x in tfs)
+    if intent in ("setups", "why"):
+        blocks = [b for x in tfs for b in _setups(x, V[x], side, True)]
+        if intent == "why":
+            blocks = [b for b in blocks if not b.startswith("⏳")]
+        if not blocks:
+            what = "" if side == "any" else side + " "
+            return f"No valid {what}setup on {'/'.join(tfs)} right now. I'll message you the moment one forms."
+        return "\n\n".join(blocks)
+    if intent == "full":
+        parts = [price] + [_structure_text(x, V[x]) for x in tfs]
+        parts += [b for x in tfs for b in _setups(x, V[x], "any", False)]
+        return "\n\n".join(parts)
+    # summary / greeting
+    bias = " · ".join(f"{x} {'↑' if V[x]['trend'] == 'bullish' else '↓'}" for x in V)
+    valid = [b for x in V for b in _setups(x, V[x], "any", False) if not b.startswith("⏳")]
+    tail = (f"{len(valid)} valid setup{'s' if len(valid) != 1 else ''} — ask \"any setup?\"" if valid
+            else "No valid setup right now. Ask \"15m?\" or \"levels?\" for details.")
+    return f"{price}\n{bias}\n{tail}"
 
 
 def reply(text, view):
-    """A short answer to one message, from the bot's latest reading of the chart."""
-    t = text.lower()
-    tfs_all = list(view["tfs"])
-    pats = (("1H", r"\b1\s?h|hour|\b60\b"), ("15m", r"\b15"), ("5m", r"(?<!1)\b5\s?m|(?<!\d)5\s?min|five"))
-    asked = [tf for tf, p in pats if re.search(p, t)]
-    tfs = asked or tfs_all
-    V = view["tfs"]
-    side = 1 if "buy" in t or "long" in t else -1 if "sell" in t or "short" in t else None
-    price = f"Gold {fmt(view['price'])} ({hhmm(view['t'])})"
-    valid = [ln for tf in tfs_all for ln in _setup_lines(tf, V[tf]) if "forming" not in ln]
+    intent, tfs, side = parse(text)
+    if len(tfs) > 1:
+        return "\n\n".join(answer(intent, x, side, view) for x in tfs)
+    out = answer(intent, tfs[0] if tfs else "all", side, view)
+    if intent == "summary" and re.match(r"\W*(hi|hey|hello|yo|gm|good)", text.lower()):
+        out = "Hey 👋 " + out
+    return out
 
-    if t in ("/help", "help", "?") or "what can you" in t:
-        return ("Ask me things like:\n• 15m? / 5m trend?\n• any setup? / buy setups?\n• levels? (IDM, DF)\n"
-                "• counter?\n• price?\n• full (everything)\nAlerts come on their own when a setup is on.")
-    if any(k in t for k in ("full", "status", "everything", "all tf", "overview")):
-        lines = [price] + [_levels(tf, V[tf]) for tf in tfs]
-        lines += [ln for tf in tfs for ln in _setup_lines(tf, V[tf])] or ["No setups right now."]
-        return "\n".join(lines)
-    if any(k in t for k in ("setup", "trade", "entry", "opportunit", "signal", "zone", " ob", "order")) or side:
-        lines = [ln for tf in tfs for ln in _setup_lines(tf, V[tf], side)]
-        if not lines:
-            what = {1: "buy ", -1: "sell "}.get(side, "")
-            return f"No {what}setup on {'/'.join(tfs)} right now. I'll alert you when one forms."
-        return "\n".join(lines)
-    if "counter" in t:
-        return "\n".join(_counter(tf, V[tf]) for tf in tfs)
-    if any(k in t for k in ("idm", "df", "level", "high", "low", "liquidity")):
-        return "\n".join(_levels(tf, V[tf]) for tf in tfs)
-    if "price" in t or "where" in t:
-        return price
-    if any(k in t for k in ("trend", "bias", "structure", "direction", "scenario", "market", "doing", "going")) or asked:
-        return "\n".join(_levels(tf, V[tf]) for tf in tfs)
-    if re.fullmatch(r"\W*(thanks?( you)?|thx|ok(ay)?|great|nice|cool|got it)\W*", t):
-        return "👍"
-    # greeting or anything else: one-line picture
-    bias = " · ".join(f"{tf} {'↑' if V[tf]['trend'] == 'bullish' else '↓'}" for tf in tfs_all)
-    tail = f"{len(valid)} valid setup{'s' if len(valid) != 1 else ''}." if valid else "No valid setup right now."
-    hi = "Hey 👋 " if any(t.startswith(g) for g in ("hi", "hey", "hello", "yo", "gm", "good")) else ""
-    return f"{hi}{price}\n{bias}\n{tail}"
+
+def build_answers(view):
+    """Every answer the instant-reply helper may need, keyed intent|tf|side."""
+    out = {}
+    for intent in ("summary", "help", "price", "structure", "levels", "counter", "setups", "why", "full", "thanks"):
+        for tf in ("all",) + tuple(view["tfs"]):
+            for side in (("any", "buy", "sell") if intent in ("setups", "why") else ("any",)):
+                out[f"{intent}|{tf}|{side}"] = answer(intent, tf, side, view)
+    return out
 
 
 def answer_messages(state, view):
-    """Reply to messages you sent the bot since the last check (only your own chat)."""
-    if os.environ.get("DRY_RUN") or not view:
+    """Fallback (no instant helper): reply to messages sent since the last check (only your own chat)."""
+    if os.environ.get("DRY_RUN") or not view or os.environ.get("WORKER_URL"):
         return
     tok, me = os.environ["TELEGRAM_TOKEN"], str(os.environ["TELEGRAM_CHAT_ID"])
     q = urllib.parse.urlencode({"offset": state.get("tg_offset", 0), "timeout": 0, "allowed_updates": '["message"]'})
@@ -207,6 +299,16 @@ def answer_messages(state, view):
         if str(m.get("chat", {}).get("id")) != me or not m.get("text") or m["text"].strip() == "/start":
             continue
         send(reply(m["text"].strip(), view))
+
+
+def push_answers(view):
+    """Send the latest answers to the instant-reply helper (Cloudflare Worker), if one is set up."""
+    url, key = os.environ.get("WORKER_URL"), os.environ.get("WORKER_KEY")
+    if not url or not key or os.environ.get("DRY_RUN"):
+        return
+    body = json.dumps({"t": view["t"], "answers": build_answers(view)}).encode()
+    http_json(url.rstrip("/") + "/update", headers={"Content-Type": "application/json", "X-Key": key,
+                                                  "User-Agent": "precision-room-bot"}, data=body)
 
 
 def send(text):
@@ -284,6 +386,7 @@ def main():
         state.pop("snapshot", None)
         state["view"] = build_view(engines, c5[-1].c, c5[-1].t + 300000)
         answer_messages(state, state["view"])
+        push_answers(state["view"])
     with open(state_file, "w") as f:
         json.dump(state, f)
     print(f"sent {sent}")

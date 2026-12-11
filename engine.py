@@ -40,6 +40,7 @@ class Event:
     sl: float
     tp: float
     counter: bool = False
+    why: dict = None    # the reasons behind the setup (prices in real terms), for the messages
 
 
 # ───────────── Market structure (rulebook 1, 1.8, 2, 2.1) ─────────────
@@ -251,6 +252,7 @@ class Setup:
     validNow: bool = False
     entryNow: bool = False
     earlyEntryNow: bool = False   # price reached the entry before the higher-timeframe break
+    info: dict = None             # reasons recorded when the setup became valid
 
 
 class Engine:
@@ -326,6 +328,9 @@ class Engine:
                     s.sl = s.bot
                     s.counter = self.st.trend != d
                     s.tp = s.entry + (self.s.ct_rr if s.counter else rr) * (s.entry - s.sl)
+                    s.info = {"zone_hi": d * s.top if d == 1 else d * s.bot, "zone_lo": d * s.bot if d == 1 else d * s.top,
+                              "ob_t": s.startTime, "bos": d * s.bosLvl, "idm": d * s.recLow, "idm_inside": inside,
+                              "ct_x": self.st.ctX, "ext": self.st.extP}
                     self._check_htf(s, d)
                     if l <= s.entry:
                         self._try_enter(s)
@@ -361,6 +366,8 @@ class Engine:
                         s.sl = s.corrLow
                         s.counter = self.st.trend != d
                         s.tp = s.entry + (self.s.ct_rr if s.counter else rr) * (s.entry - s.sl)
+                        s.info = {"a": d * s.bot, "b": d * s.top, "c": d * s.corrLow, "of_t": s.startTime,
+                                  "ct_x": self.st.ctX, "ext": self.st.extP}
                         self._check_htf(s, d)
                     else:
                         s.state = 0
@@ -437,13 +444,13 @@ class Engine:
                           -H[i - P] if i >= P else None, sellOk)
             for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
                 if s.entryNow:
-                    events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter))
+                    events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 elif s.earlyEntryNow:
-                    events.append(Event(k.t, close_t, s.kind, "early entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter))
+                    events.append(Event(k.t, close_t, s.kind, "early entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 elif s.validNow and s.htfOk:
-                    events.append(Event(k.t, close_t, s.kind, "ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter))
+                    events.append(Event(k.t, close_t, s.kind, "ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 elif s.validNow:
-                    events.append(Event(k.t, close_t, s.kind, "early ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter))
+                    events.append(Event(k.t, close_t, s.kind, "early ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
         return events
 
     def status(self):
@@ -452,7 +459,7 @@ class Engine:
         for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
             if s.state == 4:
                 setups.append({"kind": s.kind, "d": d, "stage": "valid", "entry": d * s.entry, "sl": d * s.sl,
-                               "tp": d * s.tp, "htfOk": s.htfOk, "counter": s.counter})
+                               "tp": d * s.tp, "htfOk": s.htfOk, "counter": s.counter, "why": s.info})
             elif s.state in (1, 2, 3):
                 setups.append({"kind": s.kind, "d": d, "stage": "forming", "top": d * s.top if d == 1 else d * s.bot,
                                "bot": d * s.bot if d == 1 else d * s.top})
