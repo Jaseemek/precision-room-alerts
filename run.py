@@ -307,8 +307,11 @@ def push_answers(view):
     if not url or not key or os.environ.get("DRY_RUN"):
         return
     body = json.dumps({"t": view["t"], "answers": build_answers(view)}).encode()
-    http_json(url.rstrip("/") + "/update", headers={"Content-Type": "application/json", "X-Key": key,
-                                                  "User-Agent": "precision-room-bot"}, data=body)
+    try:
+        http_json(url.rstrip("/") + "/update", headers={"Content-Type": "application/json", "X-Key": key,
+                                                      "User-Agent": "precision-room-bot"}, data=body)
+    except Exception as e:   # never let the reply helper stop the alerts
+        print("reply helper update failed:", e)
 
 
 def send(text):
