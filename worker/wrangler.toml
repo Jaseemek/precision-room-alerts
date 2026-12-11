@@ -5,4 +5,4 @@ workers_dev = true
 
 [[kv_namespaces]]
 binding = "KV"
-id = "KV_ID"
+id = "87db9da644d146d498b24e1a6e88be38"
