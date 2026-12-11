@@ -22,7 +22,7 @@ from engine import Candle, Engine, Settings
 
 SYMBOL = "XAUUSD"
 # timeframe -> minutes. Every timeframe is built from the same 5m candles, so one data request per run is enough.
-TIMEFRAMES = {"15m": 15, "5m": 5, "1H": 60}
+TIMEFRAMES = {"15m": 15, "5m": 5, "1H": 60, "4H": 240}
 HTF_FOR = {"5m": "15m"}          # rulebook 3.4: 5m setups need a 15m break first
 IST = timezone(timedelta(hours=5, minutes=30))
 API = "https://api.twelvedata.com/time_series"
@@ -41,9 +41,9 @@ def week_start(weeks_back):
     return monday - timedelta(weeks=weeks_back)
 
 
-def fetch_5m(start):
-    """XAU/USD 5-minute candles from Twelve Data (free plan: 800 requests a day; this uses 1 per run)."""
-    q = urllib.parse.urlencode({"symbol": "XAU/USD", "interval": "5min", "outputsize": 5000, "timezone": "UTC",
+def fetch_5m(start, interval="5min", step_ms=300000):
+    """XAU/USD candles from Twelve Data (free plan: 800 requests a day; 5min uses 1 per run, 1h about 6 a day)."""
+    q = urllib.parse.urlencode({"symbol": "XAU/USD", "interval": interval, "outputsize": 5000, "timezone": "UTC",
                                 "order": "ASC", "start_date": start.strftime("%Y-%m-%d %H:%M:%S"),
                                 "apikey": os.environ["TWELVEDATA_KEY"]})
     js = http_json(f"{API}?{q}")
@@ -53,9 +53,50 @@ def fetch_5m(start):
     out = []
     for v in js["values"]:
         t = int(datetime.strptime(v["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
-        if t + 300000 <= now_ms:   # closed candles only
+        if t + step_ms <= now_ms:   # closed candles only
             out.append(Candle(t, float(v["open"]), float(v["high"]), float(v["low"]), float(v["close"])))
     return out
+
+
+NY = None
+try:
+    from zoneinfo import ZoneInfo
+    NY = ZoneInfo("America/New_York")
+except Exception:
+    pass
+
+
+def aggregate_4h(c1):
+    """4H candles from 1H ones, aligned like OANDA on TradingView: the day starts 17:00 New York,
+    so 4H candles open at 22, 02, 06 ... UTC in winter (21, 01, 05 ... in US summer). Only finished candles."""
+    ms, out, cur = 4 * 3600000, [], None
+    for k in c1:
+        dt = datetime.fromtimestamp(k.t / 1000, timezone.utc)
+        off = int(dt.astimezone(NY).utcoffset().total_seconds() // 3600) if NY else -5
+        anchor = ((17 - off) % 24) * 3600000
+        start = k.t - ((k.t - anchor) % ms)
+        if cur is None or cur.t != start:
+            if cur is not None:
+                out.append(cur)
+            cur = Candle(start, k.o, k.h, k.l, k.c)
+        else:
+            cur.h, cur.l, cur.c = max(cur.h, k.h), min(cur.l, k.l), k.c
+    if cur is not None and c1 and c1[-1].t + 3600000 >= cur.t + ms:
+        out.append(cur)
+    return out
+
+
+def candles_4h(state):
+    """4H history from 1H candles, fetched only when a new 4H candle has closed (about 6 requests a day), cached."""
+    now = int(time.time() * 1000)
+    cache = state.get("c1h") or []
+    c4 = aggregate_4h([Candle(*x) for x in cache])
+    # refetch when nothing is cached, or a 4H candle has closed since the last cached one (+1 min for the data)
+    if not c4 or now >= c4[-1].t + 2 * 4 * 3600000 + 60000:
+        c1 = fetch_5m(week_start(26), "1h", 3600000)
+        state["c1h"] = [[k.t, k.o, k.h, k.l, k.c] for k in c1]
+        c4 = aggregate_4h(c1)
+    return c4
 
 
 def aggregate(c5, minutes):
@@ -85,7 +126,7 @@ def hhmm(ms):
     return datetime.fromtimestamp(ms / 1000, IST).strftime("%H:%M")
 
 
-TF_ORDER = ("1H", "15m", "5m")
+TF_ORDER = ("4H", "1H", "15m", "5m")
 
 
 # ───────────── Why a setup is valid, in the rulebook's words ─────────────
@@ -152,7 +193,7 @@ def build_view(engines, price, close_t):
 
 def parse(text):
     t = text.lower().strip()
-    pats = (("1H", r"\b1\s?h|hour|\b60\b"), ("15m", r"\b15"), ("5m", r"(?<!1)\b5\s?m|(?<!\d)5\s?min|five"))
+    pats = (("4H", r"\b4\s?h|four hour|\b240\b"), ("1H", r"\b1\s?h|(?<!4 )(?<!four )\bhour|\b60\b"), ("15m", r"\b15"), ("5m", r"(?<!1)\b5\s?m|(?<!\d)5\s?min|five"))
     tfs = [tf for tf, p in pats if re.search(p, t)]
     side = "buy" if re.search(r"\b(buy|long|bull)", t) else "sell" if re.search(r"\b(sell|short|bear)", t) else "any"
     if re.fullmatch(r"\W*(thanks?( you)?|thx|ok(ay)?|great|nice|cool|got it)\W*", t):
@@ -264,7 +305,7 @@ def answer(intent, tf, side, view):
     if intent == "price":
         return price
     if intent == "about":
-        return ("Yes. I stay quiet and only message you when there's a trade setup. I check 1H, 15m and 5m silently at every 5m close, and I message only for:\n"
+        return ("Yes. I stay quiet and only message you when there's a trade setup. I check 4H, 1H, 15m and 5m silently at every 5m close, and I message only for:\n"
                 "• 🟢/🔴 a setup that is ready (every rule met) and when price reaches its entry\n"
                 "• 🔄 a counter-trade confirmation\n"
                 "• ⚡ early counter-trend setups (before the 15m break)\n"
@@ -388,7 +429,14 @@ def main():
     # higher timeframes first, so lower ones can read their breaks
     for tf in sorted(TIMEFRAMES, key=lambda x: -TIMEFRAMES[x]):
         minutes = TIMEFRAMES[tf]
-        candles = aggregate(c5, minutes)
+        if tf == "4H":
+            try:
+                candles = candles_4h(state)
+            except Exception as e:   # the 4H feed must never stop the other alerts
+                print("4H skipped:", e)
+                continue
+        else:
+            candles = aggregate(c5, minutes)
         if not candles:
             continue
         htf = HTF_FOR.get(tf)

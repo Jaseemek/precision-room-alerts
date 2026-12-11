@@ -5,7 +5,7 @@
 
 function parse(text) {
   const t = text.toLowerCase().trim();
-  const pats = [["1H", /\b1\s?h|hour|\b60\b/], ["15m", /\b15/], ["5m", /(?<!1)\b5\s?m|(?<!\d)5\s?min|five/]];
+  const pats = [["4H", /\b4\s?h|four hour|\b240\b/], ["1H", /\b1\s?h|(?<!4 )(?<!four )\bhour|\b60\b/], ["15m", /\b15/], ["5m", /(?<!1)\b5\s?m|(?<!\d)5\s?min|five/]];
   const tfs = pats.filter(([, p]) => p.test(t)).map(([tf]) => tf);
   const side = /\b(buy|long|bull)/.test(t) ? "buy" : /\b(sell|short|bear)/.test(t) ? "sell" : "any";
   let intent;
