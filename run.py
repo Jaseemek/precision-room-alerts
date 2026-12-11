@@ -232,7 +232,10 @@ def _setups(tf, st, side, with_why):
             out.append(f"⏳ {tf} {s} OB {fmt(z['bot'])}–{fmt(z['top'])}: BOS done ({'above' if up else 'below'} {fmt(z['bos'])}), "
                        f"waiting for the IDM: price must trade {'below' if up else 'above'} {fmt(z['idm'])}. Not valid yet.")
         elif z.get("allowed") and z["kind"] == "order flow" and z.get("pullOk"):
-            out.append(f"⏳ {tf} possible {s} order flow: needs a body close {'above' if up else 'below'} B {fmt(z['b'])}. Not valid yet.")
+            swept = z.get("brk") is not None and abs(z["brk"] - z["b"]) > 1e-9
+            lvl = (f"the wick {fmt(z['brk'])} (a wick already went {'above' if up else 'below'} B {fmt(z['b'])} without a body close)"
+                   if swept else f"B {fmt(z['b'])}")
+            out.append(f"⏳ {tf} possible {s} order flow: needs a body close {'above' if up else 'below'} {lvl}. Not valid yet.")
     return out
 
 

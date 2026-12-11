@@ -119,6 +119,8 @@ class Structure:
                 self.ctPhase = 3
                 self.ctDir = -self.trend
                 self.ctNow = True
+            elif (h > self.ctX) if bear else (l < self.ctX):
+                self.ctX = h if bear else l   # rule 8.4b: a wick past X: a body must now close past that wick
 
     def _corr_ok(self, bar, i):
         return bar is not None and bar >= self.extBar and bar < i
@@ -255,6 +257,7 @@ class Setup:
     prevHigh: float = None
     mLow: float = None
     pullOk: bool = False
+    brk: float = None       # order flow: B, or the furthest wick past B without a body close (rule 3b.4)
     htfOk: bool = True
     counter: bool = False
     validNow: bool = False
@@ -366,7 +369,9 @@ class Engine:
                     s.corrLow, s.corrBar = l, i
                 if l < s.mLow:
                     s.pullOk = True
-                if c > s.top:
+                if c <= s.brk and h > s.brk:
+                    s.brk = h   # rule 3b.4: a wick swept B: the body must now close past that wick
+                elif c > s.brk:
                     if trendOk and s.pullOk:
                         s.state = 4
                         s.validNow = True
@@ -394,6 +399,7 @@ class Engine:
                     and s.prevHigh is not None and swH > s.prevHigh):
                 s.state = 1
                 s.top, s.bot = swH, s.swLow
+                s.brk = swH
                 s.startBar = pivBar
                 s.startTime = t - self.s.piv_len * self.tf_ms
                 s.corrLow, s.corrBar = lowN, i
@@ -475,7 +481,7 @@ class Engine:
                 if s.kind == "order block" and s.state == 3:
                     z["idm"], z["bos"] = d * s.recLow, d * s.bosLvl
                 if s.kind == "order flow":
-                    z["b"], z["pullOk"] = d * s.top, s.pullOk
+                    z["b"], z["pullOk"], z["brk"] = d * s.top, s.pullOk, d * s.brk
                 setups.append(z)
         return {"trend": "bullish" if st.trend == 1 else "bearish", "ext": st.extP, "confirmed": st.confirmed,
                 "rec": st.recP if st.recSet else None, "prot": st.protP,
