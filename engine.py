@@ -65,12 +65,17 @@ class Structure:
         self.ctDir = 0
         self.ctX = None
         self.ctNow = False
+        # rule 1.10: a wick past the confirmed high / low makes a new one with its own IDM
+        self.extSwBar = None
+        self.swSet = False
+        self.swIdmP = self.swIdmBar = self.swOppP = None
+        self.swIdmNow = False
         # per-candle flags
         self.idmNow = self.dbNow = self.dfNow = False
         self.dbFromBar = None
 
     def step(self, i, h, l, c):
-        self.idmNow = self.dbNow = self.dfNow = False
+        self.idmNow = self.dbNow = self.dfNow = self.swIdmNow = False
         self.ctNow = False
         self.dbFromBar = None
         if not self.started:
@@ -112,6 +117,13 @@ class Structure:
         bear = self.trend == -1
         if self.dbNow or self.dfNow:
             self.ctPhase, self.ctDir = 0, 0
+            self.swSet = False
+        elif self.swIdmNow:
+            # rule 1.10: the new high / low was confirmed by its IDM: watch for a counter-trade again
+            # (a counter-trade already confirmed stays on until the next DB / DF)
+            if self.ctPhase != 3:
+                self.ctPhase, self.ctDir = 1, 0
+                self.ctX = self.swOppP
         elif self.idmNow:
             self.ctPhase, self.ctDir = 1, 0
             self.ctX = self.runOppP
@@ -170,6 +182,12 @@ class Structure:
         else:
             if l < self.runOppP:
                 self.runOppP, self.runOppBar = l, i
+            if self.swSet:
+                self.swOppP = min(self.swOppP, l)
+                if l < self.swIdmP and c <= self.extP:
+                    # rule 1.10: the IDM of the new high is taken: that high is confirmed
+                    self.swSet = False
+                    self.swIdmNow = self.idmNow = True
             if c > self.extP:
                 self.dbNow = True
                 self.dbFromBar = self.extBar
@@ -181,7 +199,12 @@ class Structure:
                 self.extP, self.extBar = h, i
                 self.runOppP, self.runOppBar = l, i
             elif h > self.extP:
-                self.extP = h   # rule 1.9: a wick above the confirmed high: a body must close above that wick
+                # rule 1.9: a wick above the confirmed high: a body must close above that wick.
+                # Rule 1.10: it is also a new high; its IDM = the last correction low made after the previous high.
+                last = self.extBar if self.extSwBar is None or self.extSwBar < self.extBar else self.extSwBar
+                if self.cLowBar is not None and last < self.cLowBar < i:
+                    self.swSet, self.swIdmP, self.swIdmBar = True, self.cLowP, self.cLowBar
+                self.extP, self.extSwBar, self.swOppP = h, i, l
 
     def _bear(self, i, h, l, c):
         if self.protFloat:
@@ -220,6 +243,12 @@ class Structure:
         else:
             if h > self.runOppP:
                 self.runOppP, self.runOppBar = h, i
+            if self.swSet:
+                self.swOppP = max(self.swOppP, h)
+                if h > self.swIdmP and c >= self.extP:
+                    # rule 1.10 (mirror): the IDM of the new low is taken: that low is confirmed
+                    self.swSet = False
+                    self.swIdmNow = self.idmNow = True
             if c < self.extP:
                 self.dbNow = True
                 self.dbFromBar = self.extBar
@@ -231,7 +260,11 @@ class Structure:
                 self.extP, self.extBar = l, i
                 self.runOppP, self.runOppBar = h, i
             elif l < self.extP:
-                self.extP = l   # rule 1.9 (mirror)
+                # rule 1.9 / 1.10 (mirror): a wick below the confirmed low is a new low with its own IDM
+                last = self.extBar if self.extSwBar is None or self.extSwBar < self.extBar else self.extSwBar
+                if self.cHighBar is not None and last < self.cHighBar < i:
+                    self.swSet, self.swIdmP, self.swIdmBar = True, self.cHighP, self.cHighBar
+                self.extP, self.extSwBar, self.swOppP = l, i, h
 
 
 class Leg:
@@ -516,5 +549,5 @@ class Engine:
                     z["b"], z["pullOk"], z["brk"] = d * s.top, s.pullOk, d * s.brk
                 setups.append(z)
         return {"trend": "bullish" if st.trend == 1 else "bearish", "ext": st.extP, "confirmed": st.confirmed,
-                "rec": st.recP if st.recSet else None, "prot": st.protP,
+                "rec": st.recP if st.recSet else None, "prot": st.protP, "swIdm": st.swIdmP if st.swSet else None,
                 "ctPhase": st.ctPhase, "ctDir": st.ctDir, "ctX": st.ctX, "setups": setups}

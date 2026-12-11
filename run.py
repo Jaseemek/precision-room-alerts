@@ -227,7 +227,10 @@ def _structure_text(tf, st):
     below, above = ("below", "above") if bull else ("above", "below")
     out = [f"{tf} is {'BULLISH' if bull else 'BEARISH'}."]
     if st["ext"] is not None:
-        if st["confirmed"]:
+        if st["confirmed"] and st.get("swIdm") is not None:
+            out.append(f"New {hl} {fmt(st['ext'])}: a wick went past the confirmed {hl}. It is confirmed when price trades "
+                       f"{below} its IDM {fmt(st['swIdm'])}. A body close {above} {fmt(st['ext'])} is the next DB.")
+        elif st["confirmed"]:
             out.append(f"The {hl} {fmt(st['ext'])} is confirmed (IDM taken). A body close {above} it is the next DB.")
         else:
             idm = f" It is confirmed when price trades {below} the IDM {fmt(st['rec'])}." if st["rec"] is not None else ""
