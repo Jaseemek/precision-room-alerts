@@ -68,7 +68,7 @@ class Structure:
         # rule 1.10: a wick past the confirmed high / low makes a new one with its own IDM
         self.extSwBar = None
         self.swSet = False
-        self.swIdmP = self.swIdmBar = self.swOppP = None
+        self.swIdmP = self.swIdmBar = self.swOppP = self.swOppBar = None
         self.swIdmNow = False
         # per-candle flags
         self.idmNow = self.dbNow = self.dfNow = False
@@ -183,11 +183,15 @@ class Structure:
             if l < self.runOppP:
                 self.runOppP, self.runOppBar = l, i
             if self.swSet:
-                self.swOppP = min(self.swOppP, l)
+                if l < self.swOppP:
+                    self.swOppP, self.swOppBar = l, i
                 if l < self.swIdmP and c <= self.extP:
                     # rule 1.10: the IDM of the new high is taken: that high is confirmed
                     self.swSet = False
                     self.swIdmNow = self.idmNow = True
+                    # it replaces the old one completely: the next DB starts from it, its L/H is the extreme since it
+                    self.extBar = self.extSwBar
+                    self.runOppP, self.runOppBar = self.swOppP, self.swOppBar
             if c > self.extP:
                 self.dbNow = True
                 self.dbFromBar = self.extBar
@@ -204,7 +208,7 @@ class Structure:
                 last = self.extBar if self.extSwBar is None or self.extSwBar < self.extBar else self.extSwBar
                 if self.cLowBar is not None and last < self.cLowBar < i:
                     self.swSet, self.swIdmP, self.swIdmBar = True, self.cLowP, self.cLowBar
-                self.extP, self.extSwBar, self.swOppP = h, i, l
+                self.extP, self.extSwBar, self.swOppP, self.swOppBar = h, i, l, i
 
     def _bear(self, i, h, l, c):
         if self.protFloat:
@@ -244,11 +248,15 @@ class Structure:
             if h > self.runOppP:
                 self.runOppP, self.runOppBar = h, i
             if self.swSet:
-                self.swOppP = max(self.swOppP, h)
+                if h > self.swOppP:
+                    self.swOppP, self.swOppBar = h, i
                 if h > self.swIdmP and c >= self.extP:
                     # rule 1.10 (mirror): the IDM of the new low is taken: that low is confirmed
                     self.swSet = False
                     self.swIdmNow = self.idmNow = True
+                    # it replaces the old one completely: the next DB starts from it, its L/H is the extreme since it
+                    self.extBar = self.extSwBar
+                    self.runOppP, self.runOppBar = self.swOppP, self.swOppBar
             if c < self.extP:
                 self.dbNow = True
                 self.dbFromBar = self.extBar
@@ -264,7 +272,7 @@ class Structure:
                 last = self.extBar if self.extSwBar is None or self.extSwBar < self.extBar else self.extSwBar
                 if self.cHighBar is not None and last < self.cHighBar < i:
                     self.swSet, self.swIdmP, self.swIdmBar = True, self.cHighP, self.cHighBar
-                self.extP, self.extSwBar, self.swOppP = l, i, h
+                self.extP, self.extSwBar, self.swOppP, self.swOppBar = l, i, h, i
 
 
 class Leg:
