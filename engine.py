@@ -298,6 +298,7 @@ class Setup:
     entryNow: bool = False
     earlyEntryNow: bool = False   # price reached the entry before the higher-timeframe break
     info: dict = None             # reasons recorded when the setup became valid
+    corrSet: bool = False
 
 
 class Engine:
@@ -359,6 +360,7 @@ class Engine:
                 s.bosLvl, s.bosBar = s.moveHi, s.moveBar
                 s.recLow, s.recBar = s.corrLow, s.corrBar
                 s.moveHi, s.moveBar = h, i
+                s.corrSet = False
                 s.state = 3
             else:
                 if h > s.moveHi:
@@ -366,9 +368,20 @@ class Engine:
                 if l < s.corrLow:
                     s.corrLow, s.corrBar = l, i
         elif s.state == 3:
-            if h > s.moveHi:
-                s.moveHi, s.moveBar = h, i
-            if l < s.recLow:
+            taken = l < s.recLow
+            if not taken:
+                # rule 3 step 5: the IDM is the correction that made the latest BOS. Each new BOS (a body close
+                # above the move's high, after a correction) moves the IDM up to that correction's low.
+                if s.corrSet and c > s.moveHi:
+                    s.bosLvl, s.bosBar = s.moveHi, s.moveBar
+                    s.recLow, s.recBar = s.corrLow, s.corrBar
+                    s.corrSet = False
+                    s.moveHi, s.moveBar = h, i
+                elif h > s.moveHi:
+                    s.moveHi, s.moveBar = h, i   # a wick above is a sweep: the next BOS needs a body past it
+                if (not s.corrSet and l < l1) or (s.corrSet and l < s.corrLow):
+                    s.corrLow, s.corrBar, s.corrSet = l, i, True
+            if taken:
                 if trendOk:
                     s.state = 4
                     s.validNow = True
