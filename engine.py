@@ -469,8 +469,14 @@ class Engine:
                 setups.append({"kind": s.kind, "d": d, "stage": "valid", "entry": d * s.entry, "sl": d * s.sl,
                                "tp": d * s.tp, "htfOk": s.htfOk, "counter": s.counter, "why": s.info})
             elif s.state in (1, 2, 3):
-                setups.append({"kind": s.kind, "d": d, "stage": "forming", "top": d * s.top if d == 1 else d * s.bot,
-                               "bot": d * s.bot if d == 1 else d * s.top})
+                z = {"kind": s.kind, "d": d, "stage": "forming", "state": s.state,
+                     "top": d * s.top if d == 1 else d * s.bot, "bot": d * s.bot if d == 1 else d * s.top,
+                     "allowed": st.trend == d or (self.s.use_counter and st.ctDir == d)}
+                if s.kind == "order block" and s.state == 3:
+                    z["idm"], z["bos"] = d * s.recLow, d * s.bosLvl
+                if s.kind == "order flow":
+                    z["b"], z["pullOk"] = d * s.top, s.pullOk
+                setups.append(z)
         return {"trend": "bullish" if st.trend == 1 else "bearish", "ext": st.extP, "confirmed": st.confirmed,
                 "rec": st.recP if st.recSet else None, "prot": st.protP,
                 "ctPhase": st.ctPhase, "ctDir": st.ctDir, "ctX": st.ctX, "setups": setups}

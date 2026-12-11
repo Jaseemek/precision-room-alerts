@@ -209,24 +209,40 @@ def _counter_text(tf, st):
 
 
 def _setups(tf, st, side, with_why):
+    """Valid setups (every rule met), plus near-complete ones in an allowed direction.
+    Bare OB candidates without a BOS are not shown: by the rulebook they are not OBs yet."""
     out = []
     for z in st["setups"]:
         if side != "any" and z["d"] != (1 if side == "buy" else -1):
             continue
         s = "BUY" if z["d"] == 1 else "SELL"
         k = "OB" if z["kind"] == "order block" else "order flow"
+        up = z["d"] == 1
         if z["stage"] == "valid":
             ct = " (counter-trend)" if z["counter"] else ""
             early = "" if z["htfOk"] else " · early, 15m not broken"
-            block = [f"{'🟢' if z['d'] == 1 else '🔴'} {tf} {s} {k}{ct}{early}",
+            block = [f"{'🟢' if up else '🔴'} {tf} {s} {k}{ct}{early}",
                      plan_line(z["d"], z["entry"], z["sl"], z["tp"], z["counter"], z["kind"])]
             if with_why:
                 block += why_lines(tf, z["kind"], z["d"], z["counter"], dict(z.get("why") or {}, htfOk=z["htfOk"]))
             out.append("\n".join(block))
-        else:
-            need = "waiting for BOS + IDM" if z["kind"] == "order block" else "waiting for the break of B"
-            out.append(f"⏳ {tf} {s} {k} forming at {fmt(z['bot'])}–{fmt(z['top'])} ({need})")
+        elif z.get("allowed") and z["kind"] == "order block" and z.get("state") == 3:
+            out.append(f"⏳ {tf} {s} OB {fmt(z['bot'])}–{fmt(z['top'])}: BOS done ({'above' if up else 'below'} {fmt(z['bos'])}), "
+                       f"waiting for the IDM: price must trade {'below' if up else 'above'} {fmt(z['idm'])}. Not valid yet.")
+        elif z.get("allowed") and z["kind"] == "order flow" and z.get("pullOk"):
+            out.append(f"⏳ {tf} possible {s} order flow: needs a body close {'above' if up else 'below'} B {fmt(z['b'])}. Not valid yet.")
     return out
+
+
+def _none_text(tf, st, side):
+    """Why there is no setup on this timeframe, in rulebook terms."""
+    bull = st["trend"] == "bullish"
+    want = side if side != "any" else None
+    if want and (want == "buy") != bull and not (st["ctPhase"] == 3 and st["ctDir"] == (1 if want == "buy" else -1)):
+        x = f" (a body close {'above' if want == 'buy' else 'below'} X {fmt(st['ctX'])})" if st["ctPhase"] in (1, 2) and st["ctX"] is not None else ""
+        return (f"No valid {want} OB / order flow on {tf}. {tf} is {st['trend']}, so {want}s need a counter-trade "
+                f"{want.upper()} confirmation first{x}.")
+    return f"No valid {want + ' ' if want else ''}OB / order flow on {tf} right now."
 
 
 def answer(intent, tf, side, view):
@@ -251,8 +267,7 @@ def answer(intent, tf, side, view):
         if intent == "why":
             blocks = [b for b in blocks if not b.startswith("⏳")]
         if not blocks:
-            what = "" if side == "any" else side + " "
-            return f"No valid {what}setup on {'/'.join(tfs)} right now. I'll message you the moment one forms."
+            return "\n".join(_none_text(x, V[x], side) for x in tfs) + "\nI'll message you the moment one is valid."
         return "\n\n".join(blocks)
     if intent == "full":
         parts = [price] + [_structure_text(x, V[x]) for x in tfs]
