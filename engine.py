@@ -57,6 +57,8 @@ class Structure:
         self.runOppP = self.runOppBar = None
         self.lcLowP = self.lcLowBar = None     # last correction low (bullish)
         self.lcHighP = self.lcHighBar = None   # last correction high (bearish)
+        self.pLcLowP = self.pLcLowBar = self.pLcHighP = self.pLcHighBar = None
+        self.cLowP = self.cLowBar = self.cHighP = self.cHighBar = None
         self.protFloat = False
         # counter-trade confirmation (rulebook 8)
         self.ctPhase = 0
@@ -82,9 +84,15 @@ class Structure:
         if h <= self.refH and l >= self.refL:
             return  # inside candle: void
         if l < self.refL:
+            self.pLcLowP, self.pLcLowBar = self.lcLowP, self.lcLowBar
             self.lcLowP, self.lcLowBar = l, i
         if h > self.refH:
+            self.pLcHighP, self.pLcHighBar = self.lcHighP, self.lcHighBar
             self.lcHighP, self.lcHighBar = h, i
+        # rule 1.8: the candle that makes the new high / low can't be its own recent low / high,
+        # so use the correction made before this candle
+        self.cLowP, self.cLowBar = (self.pLcLowP, self.pLcLowBar) if self.lcLowBar == i else (self.lcLowP, self.lcLowBar)
+        self.cHighP, self.cHighBar = (self.pLcHighP, self.pLcHighBar) if self.lcHighBar == i else (self.lcHighP, self.lcHighBar)
         if self.trend == 1:
             self._bull(i, h, l, c)
         else:
@@ -131,9 +139,9 @@ class Structure:
         elif c < self.protP:
             # DF: body close below the structural low
             self.dfNow = True
-            rhOk = self._corr_ok(self.lcHighBar, i)
-            self.recP = self.lcHighP if rhOk else self.extP
-            self.recBar = self.lcHighBar if rhOk else self.extBar
+            rhOk = self._corr_ok(self.cHighBar, i)
+            self.recP = self.cHighP if rhOk else self.extP
+            self.recBar = self.cHighBar if rhOk else self.extBar
             self.recSet = True
             self.protFloat = False
             self.protP, self.protBar = self.extP, self.extBar
@@ -143,8 +151,8 @@ class Structure:
             self.runOppP, self.runOppBar = h, i
         elif not self.confirmed:
             if h > self.extP:
-                if self._corr_ok(self.lcLowBar, i):
-                    self.recP, self.recBar, self.recSet = self.lcLowP, self.lcLowBar, True
+                if self._corr_ok(self.cLowBar, i):
+                    self.recP, self.recBar, self.recSet = self.cLowP, self.cLowBar, True
                 self.extP, self.extBar = h, i
                 self.runOppP, self.runOppBar = l, i
             elif l < self.runOppP:
@@ -163,8 +171,8 @@ class Structure:
                 self.dbFromBar = self.extBar
                 self.protFloat = False
                 self.protP, self.protBar = self.runOppP, self.runOppBar
-                if self._corr_ok(self.lcLowBar, i):
-                    self.recP, self.recBar, self.recSet = self.lcLowP, self.lcLowBar, True
+                if self._corr_ok(self.cLowBar, i):
+                    self.recP, self.recBar, self.recSet = self.cLowP, self.cLowBar, True
                 self.confirmed = False
                 self.extP, self.extBar = h, i
                 self.runOppP, self.runOppBar = l, i
@@ -183,9 +191,9 @@ class Structure:
             self.runOppP, self.runOppBar = h, i
         elif c > self.protP:
             self.dfNow = True
-            rlOk = self._corr_ok(self.lcLowBar, i)
-            self.recP = self.lcLowP if rlOk else self.extP
-            self.recBar = self.lcLowBar if rlOk else self.extBar
+            rlOk = self._corr_ok(self.cLowBar, i)
+            self.recP = self.cLowP if rlOk else self.extP
+            self.recBar = self.cLowBar if rlOk else self.extBar
             self.recSet = True
             self.protFloat = False
             self.protP, self.protBar = self.extP, self.extBar
@@ -195,8 +203,8 @@ class Structure:
             self.runOppP, self.runOppBar = l, i
         elif not self.confirmed:
             if l < self.extP:
-                if self._corr_ok(self.lcHighBar, i):
-                    self.recP, self.recBar, self.recSet = self.lcHighP, self.lcHighBar, True
+                if self._corr_ok(self.cHighBar, i):
+                    self.recP, self.recBar, self.recSet = self.cHighP, self.cHighBar, True
                 self.extP, self.extBar = l, i
                 self.runOppP, self.runOppBar = h, i
             elif h > self.runOppP:
@@ -215,8 +223,8 @@ class Structure:
                 self.dbFromBar = self.extBar
                 self.protFloat = False
                 self.protP, self.protBar = self.runOppP, self.runOppBar
-                if self._corr_ok(self.lcHighBar, i):
-                    self.recP, self.recBar, self.recSet = self.lcHighP, self.lcHighBar, True
+                if self._corr_ok(self.cHighBar, i):
+                    self.recP, self.recBar, self.recSet = self.cHighP, self.cHighBar, True
                 self.confirmed = False
                 self.extP, self.extBar = l, i
                 self.runOppP, self.runOppBar = h, i
