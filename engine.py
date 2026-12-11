@@ -242,6 +242,38 @@ class Structure:
                 self.extP = l   # rule 1.9 (mirror)
 
 
+class Leg:
+    """Order-flow legs in buy space (sells use flipped prices): the lowest low (A) since the last A -> B,
+    the highest high after it (B); reports a new A -> B when a correction candle (rule 1.2) starts the pullback."""
+    def __init__(self):
+        self.mn = self.mnBar = self.mx = self.mxBar = self.mxLow = self.mxTime = None
+        self.rH = self.rL = None
+        self.reg = False
+        self.rA = self.rB = self.rBBar = self.rBTime = self.rBLow = self.rC = None
+
+    def _set_low(self, i, t, h, l):
+        self.mn, self.mnBar = l, i
+        self.mx, self.mxBar, self.mxLow, self.mxTime = h, i, l, t
+
+    def step(self, i, t, h, l):
+        self.reg = False
+        if self.rH is None:
+            self.rH, self.rL = h, l
+            self._set_low(i, t, h, l)
+            return
+        if h <= self.rH and l >= self.rL:
+            return  # inside candle: void
+        if l < self.rL and self.mxBar < i and self.mxBar > self.mnBar:
+            self.reg = True
+            self.rA, self.rB, self.rBBar, self.rBTime, self.rBLow, self.rC = self.mn, self.mx, self.mxBar, self.mxTime, self.mxLow, l
+            self._set_low(i, t, h, l)
+        elif l < self.mn:
+            self._set_low(i, t, h, l)
+        elif h > self.mx:
+            self.mx, self.mxBar, self.mxLow, self.mxTime = h, i, l, t
+        self.rH, self.rL = h, l
+
+
 # ───────────── Order blocks and order flows (rulebook 3, 3.4, 3b) ─────────────
 @dataclass
 class Setup:
@@ -288,6 +320,7 @@ class Engine:
         self.st = Structure()
         self.obBuy, self.obSell = Setup("order block"), Setup("order block")
         self.ofBuy, self.ofSell = Setup("order flow"), Setup("order flow")
+        self.legBuy, self.legSell = Leg(), Leg()
         self.bullBreakT = self.bearBreakT = None
         self.breaks = []   # (close_time, bullBreakT, bearBreakT) of this timeframe, for lower timeframes
         self._hi = 0
@@ -371,7 +404,7 @@ class Engine:
             s.startTime = t - self.tf_ms
             s.moveHi, s.moveBar = max(h, h1), i
 
-    def _step_of(self, s, d, i, t, h, l, c, swH, swL, pivBar, lowN, pivLow, trendOk):
+    def _step_of(self, s, d, i, t, h, l, c, g, trendOk):
         s.validNow = s.entryNow = s.earlyEntryNow = False
         rr = self.s.rr
         if s.state == 1:
@@ -404,21 +437,16 @@ class Engine:
                 self._check_htf(s, d)
                 if l <= s.entry:
                     self._try_enter(s)
-        if swL is not None:
-            s.swLow, s.swLowBar = swL, pivBar
-        if swH is not None:
-            beyondMain = s.state == 4
-            if ((s.state in (0, 1) or beyondMain) and s.swLow is not None and s.swLowBar < pivBar
-                    and s.prevHigh is not None and swH > s.prevHigh):
-                s.state = 1
-                s.top, s.bot = swH, s.swLow
-                s.brk = swH
-                s.startBar = pivBar
-                s.startTime = t - self.s.piv_len * self.tf_ms
-                s.corrLow, s.corrBar = lowN, i
-                s.mLow = pivLow
-                s.pullOk = lowN < pivLow
-            s.prevHigh = swH
+        # a new A -> B (rule 3b): an up-move from a low (A) made a high (B), then a correction candle started
+        # the pullback. Rule 3b.1: a forming one (state 1) is kept; after the main one is broken (state 4) the new one takes over.
+        if g.reg and s.state in (0, 4):
+            s.state = 1
+            s.top, s.bot = g.rB, g.rA
+            s.brk = max(g.rB, h)
+            s.startBar, s.startTime = g.rBBar, g.rBTime
+            s.corrLow, s.corrBar = g.rC, i
+            s.mLow = g.rBLow
+            s.pullOk = g.rC < g.rBLow
 
     def run(self, candles):
         """Replays all candles. Returns the list of events."""
@@ -464,11 +492,10 @@ class Engine:
             pBar = i - P
             self._step_ob(self.obBuy, 1, i, k.t, c0.h, c0.l, c0.c, c1.h, c1.l, c1.c, c2.l, buyOk)
             self._step_ob(self.obSell, -1, i, k.t, -c0.l, -c0.h, -c0.c, -c1.l, -c1.h, -c1.c, -c2.h, sellOk)
-            self._step_of(self.ofBuy, 1, i, k.t, c0.h, c0.l, c0.c, pH, pL, pBar, loN,
-                          L[i - P] if i >= P else None, buyOk)
-            self._step_of(self.ofSell, -1, i, k.t, -c0.l, -c0.h, -c0.c,
-                          None if pL is None else -pL, None if pH is None else -pH, pBar, -hiN,
-                          -H[i - P] if i >= P else None, sellOk)
+            self.legBuy.step(i, k.t, c0.h, c0.l)
+            self.legSell.step(i, k.t, -c0.l, -c0.h)
+            self._step_of(self.ofBuy, 1, i, k.t, c0.h, c0.l, c0.c, self.legBuy, buyOk)
+            self._step_of(self.ofSell, -1, i, k.t, -c0.l, -c0.h, -c0.c, self.legSell, sellOk)
             for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
                 if s.entryNow:
                     events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
