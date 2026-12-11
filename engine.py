@@ -429,32 +429,36 @@ class Engine:
             s.startTime = t - self.tf_ms
             s.moveHi, s.moveBar = max(h, h1), i
 
+    def _of_forming(self, s, d, i, h, l, c, trendOk):
+        """Order flow still forming (state 1): kill it, sweep B, or validate it on a body close past B."""
+        rr = self.s.rr
+        if l < s.bot or i - s.startBar > self.s.max_bars:
+            s.state = 0
+            return
+        if l < s.corrLow:
+            s.corrLow, s.corrBar = l, i
+        if l < s.mLow:
+            s.pullOk = True
+        if c <= s.brk and h > s.brk:
+            s.brk = h   # rule 3b.4: a wick swept B: the body must now close past that wick
+        elif c > s.brk:
+            if trendOk and s.pullOk:
+                s.state = 4
+                s.validNow = True
+                s.entry = s.top
+                s.sl = s.corrLow
+                s.counter = self.st.trend != d
+                s.tp = s.entry + (self.s.ct_rr if s.counter else rr) * (s.entry - s.sl)
+                s.info = {"a": d * s.bot, "b": d * s.top, "c": d * s.corrLow, "of_t": s.startTime,
+                          "ct_x": self.st.ctX, "ext": self.st.extP}
+                self._check_htf(s, d)
+            else:
+                s.state = 0
+
     def _step_of(self, s, d, i, t, h, l, c, g, trendOk):
         s.validNow = s.entryNow = s.earlyEntryNow = False
-        rr = self.s.rr
         if s.state == 1:
-            if l < s.bot or i - s.startBar > self.s.max_bars:
-                s.state = 0
-            else:
-                if l < s.corrLow:
-                    s.corrLow, s.corrBar = l, i
-                if l < s.mLow:
-                    s.pullOk = True
-                if c <= s.brk and h > s.brk:
-                    s.brk = h   # rule 3b.4: a wick swept B: the body must now close past that wick
-                elif c > s.brk:
-                    if trendOk and s.pullOk:
-                        s.state = 4
-                        s.validNow = True
-                        s.entry = s.top
-                        s.sl = s.corrLow
-                        s.counter = self.st.trend != d
-                        s.tp = s.entry + (self.s.ct_rr if s.counter else rr) * (s.entry - s.sl)
-                        s.info = {"a": d * s.bot, "b": d * s.top, "c": d * s.corrLow, "of_t": s.startTime,
-                                  "ct_x": self.st.ctX, "ext": self.st.extP}
-                        self._check_htf(s, d)
-                    else:
-                        s.state = 0
+            self._of_forming(s, d, i, h, l, c, trendOk)
         elif s.state == 4:
             if i - s.startBar > self.s.max_bars:
                 s.state = 0
@@ -464,14 +468,18 @@ class Engine:
                     self._try_enter(s)
         # a new A -> B (rule 3b): an up-move from a low (A) made a high (B), then a correction candle started
         # the pullback. Rule 3b.1: a forming one (state 1) is kept; after the main one is broken (state 4) the new one takes over.
-        if g.reg and s.state in (0, 4):
+        # Dec 11: a forming one whose B was only swept by wicks is replaced by a newer A -> B with its B past the old B
+        # (the present order flow); newer ones with B below the old B are internal and ignored.
+        if g.reg and (s.state in (0, 4) or (s.state == 1 and g.rB > s.top)):
             s.state = 1
             s.top, s.bot = g.rB, g.rA
-            s.brk = max(g.rB, h)
+            s.brk = g.rB
             s.startBar, s.startTime = g.rBBar, g.rBTime
             s.corrLow, s.corrBar = g.rC, i
             s.mLow = g.rBLow
             s.pullOk = g.rC < g.rBLow
+            # the correction candle itself may already close past B (broken now) or only wick past it (a sweep)
+            self._of_forming(s, d, i, h, l, c, trendOk)
 
     def run(self, candles):
         """Replays all candles. Returns the list of events."""
