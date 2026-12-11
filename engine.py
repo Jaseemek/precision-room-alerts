@@ -250,6 +250,7 @@ class Setup:
     counter: bool = False
     validNow: bool = False
     entryNow: bool = False
+    earlyEntryNow: bool = False   # price reached the entry before the higher-timeframe break
 
 
 class Engine:
@@ -288,10 +289,12 @@ class Engine:
     def _try_enter(self, s):
         if s.htfOk:
             s.entryNow = True
+        else:
+            s.earlyEntryNow = True
         s.state = 0
 
     def _step_ob(self, s, d, i, t, h, l, c, h1, l1, c1, l2, trendOk):
-        s.validNow = s.entryNow = False
+        s.validNow = s.entryNow = s.earlyEntryNow = False
         rr = self.s.rr
         if s.state >= 1 and c < s.bot:
             s.state = 0
@@ -340,7 +343,7 @@ class Engine:
             s.moveHi, s.moveBar = max(h, h1), i
 
     def _step_of(self, s, d, i, t, h, l, c, swH, swL, pivBar, lowN, pivLow, trendOk):
-        s.validNow = s.entryNow = False
+        s.validNow = s.entryNow = s.earlyEntryNow = False
         rr = self.s.rr
         if s.state == 1:
             if l < s.bot or i - s.startBar > self.s.max_bars:
@@ -435,11 +438,24 @@ class Engine:
             for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
                 if s.entryNow:
                     events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter))
+                elif s.earlyEntryNow:
+                    events.append(Event(k.t, close_t, s.kind, "early entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter))
                 elif s.validNow and s.htfOk:
                     events.append(Event(k.t, close_t, s.kind, "ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter))
+                elif s.validNow:
+                    events.append(Event(k.t, close_t, s.kind, "early ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter))
         return events
 
     def status(self):
         st = self.st
+        setups = []
+        for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
+            if s.state == 4:
+                setups.append({"kind": s.kind, "d": d, "stage": "valid", "entry": d * s.entry, "sl": d * s.sl,
+                               "tp": d * s.tp, "htfOk": s.htfOk, "counter": s.counter})
+            elif s.state in (1, 2, 3):
+                setups.append({"kind": s.kind, "d": d, "stage": "forming", "top": d * s.top if d == 1 else d * s.bot,
+                               "bot": d * s.bot if d == 1 else d * s.top})
         return {"trend": "bullish" if st.trend == 1 else "bearish", "ext": st.extP, "confirmed": st.confirmed,
-                "rec": st.recP if st.recSet else None, "prot": st.protP}
+                "rec": st.recP if st.recSet else None, "prot": st.protP,
+                "ctPhase": st.ctPhase, "ctDir": st.ctDir, "ctX": st.ctX, "setups": setups}
