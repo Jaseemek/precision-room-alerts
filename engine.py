@@ -308,6 +308,9 @@ class Leg:
 
 
 # ───────────── Order blocks and order flows (rulebook 3, 3.4, 3b) ─────────────
+OB_WAIT = 3   # rule 3.0c: candles after the OB candle allowed for the body close past it
+
+
 @dataclass
 class Setup:
     kind: str
@@ -339,6 +342,11 @@ class Setup:
     entryNow: bool = False
     earlyEntryNow: bool = False   # price reached the entry before the higher-timeframe break
     info: dict = None             # reasons recorded when the setup became valid
+    pTop: float = None            # OB candle waiting for a body close past it (rule 3.0c)
+    pBot: float = None
+    pBar: int = None
+    pTime: int = None
+    pMax: float = None
 
 
 class Engine:
@@ -430,12 +438,23 @@ class Engine:
             self._check_htf(s, d)
             if l <= s.entry:
                 self._try_enter(s)
-        if s.state == 0 and l1 < l2 and c1 >= l2 and c > h1:
-            s.state = 1
-            s.top, s.bot = h1, l1
-            s.startBar = i - 1
-            s.startTime = t - self.tf_ms
-            s.moveHi, s.moveBar = max(h, h1), i
+        # a new OB candle (rule 3 step 1), only when nothing else is tracked. Rule 3.0c: the body close past it
+        # may come on the next candle or a little later, as long as no candle goes beyond the OB candle first
+        if s.state != 0:
+            s.pBar = None
+        else:
+            if s.pBar is None and l1 < l2 and c1 >= l2:
+                s.pTop, s.pBot, s.pBar, s.pTime, s.pMax = h1, l1, i - 1, t - self.tf_ms, h1
+            if s.pBar is not None:
+                s.pMax = max(s.pMax, h)
+                if c > s.pTop:
+                    s.state = 1
+                    s.top, s.bot = s.pTop, s.pBot
+                    s.startBar, s.startTime = s.pBar, s.pTime
+                    s.moveHi, s.moveBar = s.pMax, i
+                    s.pBar = None
+                elif l < s.pBot or i - s.pBar >= OB_WAIT:
+                    s.pBar = None
 
     def _of_forming(self, s, d, i, h, l, c, trendOk):
         """Order flow still forming (state 1): kill it, sweep B, or validate it on a body close past B."""
