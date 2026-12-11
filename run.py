@@ -159,6 +159,8 @@ def parse(text):
         intent = "thanks"
     elif t in ("/help", "help", "?") or "what can you" in t:
         intent = "help"
+    elif re.search(r"without (me )?asking|by (your|it)self|automatic|notif|will you (message|alert|send|tell)|do you (message|alert|send)|send me (an )?alert|alert me|are you (working|running|alive|there|on)|you there|how do you work|who are you|what do you do", t):
+        intent = "about"
     elif re.search(r"\b(why|explain|reason|valid\?)", t):
         intent = "why"
     elif re.search(r"full|status|everything|overview|all tf", t):
@@ -258,6 +260,13 @@ def answer(intent, tf, side, view):
                 "I also alert you by myself when a setup is ready or price reaches the entry.")
     if intent == "price":
         return price
+    if intent == "about":
+        return ("Yes. I message you by myself, no need to ask. After every 5m candle close I check 1H, 15m and 5m, and I send:\n"
+                "• 🟢/🔴 a setup that is ready (every rule met) and when price reaches its entry\n"
+                "• 🔄 a counter-trade confirmation\n"
+                "• ⚡ early counter-trend setups (before the 15m break)\n"
+                f"Each alert says why, rule by rule. Last check: {hhmm(view['t'])}, gold {fmt(view['price'])}. "
+                "Quiet means nothing valid yet.")
     if intent in ("structure", "levels"):
         return "\n\n".join(_structure_text(x, V[x]) for x in tfs)
     if intent == "counter":
@@ -286,7 +295,7 @@ def reply(text, view):
     if len(tfs) > 1:
         return "\n\n".join(answer(intent, x, side, view) for x in tfs)
     out = answer(intent, tfs[0] if tfs else "all", side, view)
-    if intent == "summary" and re.match(r"\W*(hi|hey|hello|yo|gm|good)", text.lower()):
+    if intent == "summary" and re.match(r"\W*(hi|hey|hello|yo|gm|good (morning|afternoon|evening))\b", text.lower()):
         out = "Hey 👋 " + out
     return out
 
@@ -294,7 +303,7 @@ def reply(text, view):
 def build_answers(view):
     """Every answer the instant-reply helper may need, keyed intent|tf|side."""
     out = {}
-    for intent in ("summary", "help", "price", "structure", "levels", "counter", "setups", "why", "full", "thanks"):
+    for intent in ("summary", "help", "about", "price", "structure", "levels", "counter", "setups", "why", "full", "thanks"):
         for tf in ("all",) + tuple(view["tfs"]):
             for side in (("any", "buy", "sell") if intent in ("setups", "why") else ("any",)):
                 out[f"{intent}|{tf}|{side}"] = answer(intent, tf, side, view)

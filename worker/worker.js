@@ -11,6 +11,7 @@ function parse(text) {
   let intent;
   if (/^\W*(thanks?( you)?|thx|ok(ay)?|great|nice|cool|got it)\W*$/.test(t)) intent = "thanks";
   else if (["/help", "help", "?"].includes(t) || t.includes("what can you")) intent = "help";
+  else if (/without (me )?asking|by (your|it)self|automatic|notif|will you (message|alert|send|tell)|do you (message|alert|send)|send me (an )?alert|alert me|are you (working|running|alive|there|on)|you there|how do you work|who are you|what do you do/.test(t)) intent = "about";
   else if (/\b(why|explain|reason|valid\?)/.test(t)) intent = "why";
   else if (/full|status|everything|overview|all tf/.test(t)) intent = "full";
   else if (/setup|trade|entry|enter|opportunit|signal|zone|\bob\b|order ?block|order ?flow/.test(t) || side !== "any") intent = "setups";
@@ -28,7 +29,7 @@ function reply(text, answers) {
   const get = (tf) => answers[`${intent}|${tf}|${s}`] || answers[`summary|${tf}|any`] || answers["summary|all|any"];
   if (tfs.length > 1) return tfs.map(get).join("\n\n");
   let out = get(tfs[0] || "all");
-  if (intent === "summary" && /^\W*(hi|hey|hello|yo|gm|good)/.test(text.toLowerCase())) out = "Hey 👋 " + out;
+  if (intent === "summary" && /^\W*(hi|hey|hello|yo|gm|good (morning|afternoon|evening))\b/.test(text.toLowerCase())) out = "Hey 👋 " + out;
   return out;
 }
 
