@@ -137,16 +137,12 @@ class Structure:
                 self.protP, self.protBar = l, i
             if h > self.refH:
                 self.protFloat = False
-        if c < self.protP and not self.confirmed and self.recSet and self.recP <= self.protP and self.extBar != i:
-            # rule 2.1: the recent low is the structural low; breaking it is the IDM, not a DF
-            self.confirmed = True
-            self.idmNow = True
-            self.protP, self.protBar = l, i
-            self.protFloat = True
-            self.runOppP, self.runOppBar = l, i
-        elif c < self.protP:
-            # DF: body close below the structural low
+        if c < self.protP:
+            # DF: body close below the structural low. Rule 2.1: if the recent low IS the structural low,
+            # this close is the IDM (H confirmed) and the DF together.
             self.dfNow = True
+            if not self.confirmed and self.recSet and self.recP <= self.protP and self.extBar != i:
+                self.idmNow = True
             rhOk = self._corr_ok(self.cHighBar, i)
             self.recP = self.cHighP if rhOk else self.extP
             self.recBar = self.cHighBar if rhOk else self.extBar
@@ -193,14 +189,10 @@ class Structure:
                 self.protP, self.protBar = h, i
             if l < self.refL:
                 self.protFloat = False
-        if c > self.protP and not self.confirmed and self.recSet and self.recP >= self.protP and self.extBar != i:
-            self.confirmed = True
-            self.idmNow = True
-            self.protP, self.protBar = h, i
-            self.protFloat = True
-            self.runOppP, self.runOppBar = h, i
-        elif c > self.protP:
+        if c > self.protP:
             self.dfNow = True
+            if not self.confirmed and self.recSet and self.recP >= self.protP and self.extBar != i:
+                self.idmNow = True   # rule 2.1 (mirror): IDM + DF together
             rlOk = self._corr_ok(self.cLowBar, i)
             self.recP = self.cLowP if rlOk else self.extP
             self.recBar = self.cLowBar if rlOk else self.extBar
