@@ -97,6 +97,12 @@ class Structure:
             self._bull(i, h, l, c)
         else:
             self._bear(i, h, l, c)
+        # rule 2.4: a wick past the structural low / high with no body close moves the DF level to that wick
+        if not self.dfNow and not self.idmNow:
+            if self.trend == 1 and l < self.protP and c >= self.protP:
+                self.protP, self.protBar = l, i
+            elif self.trend == -1 and h > self.protP and c <= self.protP:
+                self.protP, self.protBar = h, i
         self._counter(i, h, l, c)
         self.refH, self.refL = h, l
 
@@ -178,6 +184,8 @@ class Structure:
                 self.confirmed = False
                 self.extP, self.extBar = h, i
                 self.runOppP, self.runOppBar = l, i
+            elif h > self.extP:
+                self.extP = h   # rule 1.9: a wick above the confirmed high: a body must close above that wick
 
     def _bear(self, i, h, l, c):
         if self.protFloat:
@@ -230,6 +238,8 @@ class Structure:
                 self.confirmed = False
                 self.extP, self.extBar = l, i
                 self.runOppP, self.runOppBar = h, i
+            elif l < self.extP:
+                self.extP = l   # rule 1.9 (mirror)
 
 
 # ───────────── Order blocks and order flows (rulebook 3, 3.4, 3b) ─────────────
@@ -325,8 +335,11 @@ class Engine:
                 s.recLow, s.recBar = s.corrLow, s.corrBar
                 s.moveHi, s.moveBar = h, i
                 s.state = 3
-            elif l < s.corrLow:
-                s.corrLow, s.corrBar = l, i
+            else:
+                if h > s.moveHi:
+                    s.moveHi, s.moveBar = h, i   # rule 3.5: a wick above is a sweep, the BOS needs a body past it
+                if l < s.corrLow:
+                    s.corrLow, s.corrBar = l, i
         elif s.state == 3:
             if h > s.moveHi:
                 s.moveHi, s.moveBar = h, i
