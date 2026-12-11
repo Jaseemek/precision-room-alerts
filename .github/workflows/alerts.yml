@@ -1,0 +1,38 @@
+name: Precision Room alerts
+
+on:
+  # Main trigger: cron-job.org calls "workflow_dispatch" 20 seconds after every 5-minute candle closes
+  # (GitHub's own schedule often runs late, so it is only a backup here, every 30 minutes).
+  workflow_dispatch: {}
+  schedule:
+    - cron: "*/30 * * * 0-5"   # Sunday to Friday (gold is closed on Saturday)
+
+concurrency:
+  group: alerts
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # remembers which candles were already checked, so nothing is sent twice
+      - uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+      - run: python run.py
+        env:
+          TWELVEDATA_KEY: ${{ secrets.TWELVEDATA_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}

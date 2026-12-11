@@ -1,0 +1,445 @@
+"""Precision Room rules, ported line by line from precision-room.pine (version 23).
+
+Feed it closed candles oldest first. It replays the same structure (IDM / DB / DF), order block and
+order flow logic as the TradingView indicator and returns the setup events: "ready" (every condition
+met, waiting for price at the entry) and "entry" (price reached the entry).
+
+Sells use the same trick as the Pine script: prices are negated ("buy space"), so one routine serves both.
+"""
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Candle:
+    t: int        # open time, ms since epoch (UTC)
+    o: float
+    h: float
+    l: float
+    c: float
+
+
+@dataclass
+class Settings:
+    with_trend_only: bool = True
+    rr: float = 3.0
+    use_counter: bool = True
+    ct_rr: float = 2.0
+    max_bars: int = 96
+    piv_len: int = 3
+    use_htf: bool = True
+
+
+@dataclass
+class Event:
+    t: int          # open time of the candle that triggered it
+    close_t: int    # close time of that candle
+    kind: str       # "order block" / "order flow" / "counter-trade"
+    what: str       # "ready" / "entry" / "confirmed"
+    d: int          # 1 buy, -1 sell
+    entry: float
+    sl: float
+    tp: float
+    counter: bool = False
+
+
+# ───────────── Market structure (rulebook 1, 1.8, 2, 2.1) ─────────────
+class Structure:
+    def __init__(self):
+        self.started = False
+        self.refH = self.refL = None
+        self.trend = 1
+        self.extP = self.extBar = None
+        self.recP = self.recBar = None
+        self.recSet = False
+        self.confirmed = False
+        self.protP = self.protBar = None
+        self.runOppP = self.runOppBar = None
+        self.lcLowP = self.lcLowBar = None     # last correction low (bullish)
+        self.lcHighP = self.lcHighBar = None   # last correction high (bearish)
+        self.protFloat = False
+        # counter-trade confirmation (rulebook 8)
+        self.ctPhase = 0
+        self.ctDir = 0
+        self.ctX = None
+        self.ctNow = False
+        # per-candle flags
+        self.idmNow = self.dbNow = self.dfNow = False
+        self.dbFromBar = None
+
+    def step(self, i, h, l, c):
+        self.idmNow = self.dbNow = self.dfNow = False
+        self.ctNow = False
+        self.dbFromBar = None
+        if not self.started:
+            self.started = True
+            self.refH, self.refL = h, l
+            self.trend = 1
+            self.extP, self.extBar = h, i
+            self.runOppP, self.runOppBar = l, i
+            self.protP, self.protBar = l, i
+            return
+        if h <= self.refH and l >= self.refL:
+            return  # inside candle: void
+        if l < self.refL:
+            self.lcLowP, self.lcLowBar = l, i
+        if h > self.refH:
+            self.lcHighP, self.lcHighBar = h, i
+        if self.trend == 1:
+            self._bull(i, h, l, c)
+        else:
+            self._bear(i, h, l, c)
+        self._counter(i, h, l, c)
+        self.refH, self.refL = h, l
+
+    def _counter(self, i, h, l, c):
+        """Rulebook 8: after the IDM confirms the low (bearish), X = the high of the IDM move. Price corrects,
+        then a body closes above X: counter-trend buys are allowed until the next DB / DF. Bullish is the mirror."""
+        bear = self.trend == -1
+        if self.dbNow or self.dfNow:
+            self.ctPhase, self.ctDir = 0, 0
+        elif self.idmNow:
+            self.ctPhase, self.ctDir = 1, 0
+            self.ctX = self.runOppP
+        elif self.ctPhase == 1:
+            if (h > self.ctX) if bear else (l < self.ctX):
+                self.ctX = h if bear else l
+            if (l < self.refL) if bear else (h > self.refH):
+                self.ctPhase = 2
+        elif self.ctPhase == 2:
+            if (c > self.ctX) if bear else (c < self.ctX):
+                self.ctPhase = 3
+                self.ctDir = -self.trend
+                self.ctNow = True
+
+    def _corr_ok(self, bar, i):
+        return bar is not None and bar >= self.extBar and bar < i
+
+    def _bull(self, i, h, l, c):
+        if self.protFloat:
+            if l < self.protP:
+                self.protP, self.protBar = l, i
+            if h > self.refH:
+                self.protFloat = False
+        if c < self.protP and not self.confirmed and self.recSet and self.recP <= self.protP and self.extBar != i:
+            # rule 2.1: the recent low is the structural low; breaking it is the IDM, not a DF
+            self.confirmed = True
+            self.idmNow = True
+            self.protP, self.protBar = l, i
+            self.protFloat = True
+            self.runOppP, self.runOppBar = l, i
+        elif c < self.protP:
+            # DF: body close below the structural low
+            self.dfNow = True
+            rhOk = self._corr_ok(self.lcHighBar, i)
+            self.recP = self.lcHighP if rhOk else self.extP
+            self.recBar = self.lcHighBar if rhOk else self.extBar
+            self.recSet = True
+            self.protFloat = False
+            self.protP, self.protBar = self.extP, self.extBar
+            self.trend = -1
+            self.confirmed = False
+            self.extP, self.extBar = l, i
+            self.runOppP, self.runOppBar = h, i
+        elif not self.confirmed:
+            if h > self.extP:
+                if self._corr_ok(self.lcLowBar, i):
+                    self.recP, self.recBar, self.recSet = self.lcLowP, self.lcLowBar, True
+                self.extP, self.extBar = h, i
+                self.runOppP, self.runOppBar = l, i
+            elif l < self.runOppP:
+                self.runOppP, self.runOppBar = l, i
+            if self.recSet and self.extBar != i and l < self.recP:
+                self.confirmed = True
+                self.idmNow = True
+                if self.recP <= self.protP:
+                    self.protP, self.protBar = l, i
+                    self.protFloat = True
+        else:
+            if l < self.runOppP:
+                self.runOppP, self.runOppBar = l, i
+            if c > self.extP:
+                self.dbNow = True
+                self.dbFromBar = self.extBar
+                self.protFloat = False
+                self.protP, self.protBar = self.runOppP, self.runOppBar
+                if self._corr_ok(self.lcLowBar, i):
+                    self.recP, self.recBar, self.recSet = self.lcLowP, self.lcLowBar, True
+                self.confirmed = False
+                self.extP, self.extBar = h, i
+                self.runOppP, self.runOppBar = l, i
+
+    def _bear(self, i, h, l, c):
+        if self.protFloat:
+            if h > self.protP:
+                self.protP, self.protBar = h, i
+            if l < self.refL:
+                self.protFloat = False
+        if c > self.protP and not self.confirmed and self.recSet and self.recP >= self.protP and self.extBar != i:
+            self.confirmed = True
+            self.idmNow = True
+            self.protP, self.protBar = h, i
+            self.protFloat = True
+            self.runOppP, self.runOppBar = h, i
+        elif c > self.protP:
+            self.dfNow = True
+            rlOk = self._corr_ok(self.lcLowBar, i)
+            self.recP = self.lcLowP if rlOk else self.extP
+            self.recBar = self.lcLowBar if rlOk else self.extBar
+            self.recSet = True
+            self.protFloat = False
+            self.protP, self.protBar = self.extP, self.extBar
+            self.trend = 1
+            self.confirmed = False
+            self.extP, self.extBar = h, i
+            self.runOppP, self.runOppBar = l, i
+        elif not self.confirmed:
+            if l < self.extP:
+                if self._corr_ok(self.lcHighBar, i):
+                    self.recP, self.recBar, self.recSet = self.lcHighP, self.lcHighBar, True
+                self.extP, self.extBar = l, i
+                self.runOppP, self.runOppBar = h, i
+            elif h > self.runOppP:
+                self.runOppP, self.runOppBar = h, i
+            if self.recSet and self.extBar != i and h > self.recP:
+                self.confirmed = True
+                self.idmNow = True
+                if self.recP >= self.protP:
+                    self.protP, self.protBar = h, i
+                    self.protFloat = True
+        else:
+            if h > self.runOppP:
+                self.runOppP, self.runOppBar = h, i
+            if c < self.extP:
+                self.dbNow = True
+                self.dbFromBar = self.extBar
+                self.protFloat = False
+                self.protP, self.protBar = self.runOppP, self.runOppBar
+                if self._corr_ok(self.lcHighBar, i):
+                    self.recP, self.recBar, self.recSet = self.lcHighP, self.lcHighBar, True
+                self.confirmed = False
+                self.extP, self.extBar = l, i
+                self.runOppP, self.runOppBar = h, i
+
+
+# ───────────── Order blocks and order flows (rulebook 3, 3.4, 3b) ─────────────
+@dataclass
+class Setup:
+    kind: str
+    state: int = 0
+    top: float = None
+    bot: float = None
+    startBar: int = None
+    startTime: int = None
+    moveHi: float = None
+    moveBar: int = None
+    corrLow: float = None
+    corrBar: int = None
+    recLow: float = None
+    recBar: int = None
+    bosLvl: float = None
+    bosBar: int = None
+    entry: float = None
+    sl: float = None
+    tp: float = None
+    swLow: float = None
+    swLowBar: int = None
+    prevHigh: float = None
+    mLow: float = None
+    pullOk: bool = False
+    htfOk: bool = True
+    counter: bool = False
+    validNow: bool = False
+    entryNow: bool = False
+
+
+class Engine:
+    def __init__(self, tf_ms, settings=None, htf_ms=None, htf_breaks=None):
+        """htf_breaks: list of (htf_close_time, bullBreakT, bearBreakT) from the higher timeframe, oldest first.
+        Pass None when this timeframe has no higher-timeframe check (15m and above)."""
+        self.s = settings or Settings()
+        self.tf_ms = tf_ms
+        self.htf_ms = htf_ms
+        self.htf_breaks = htf_breaks
+        self.htf_active = self.s.use_htf and htf_breaks is not None
+        self.st = Structure()
+        self.obBuy, self.obSell = Setup("order block"), Setup("order block")
+        self.ofBuy, self.ofSell = Setup("order flow"), Setup("order flow")
+        self.bullBreakT = self.bearBreakT = None
+        self.breaks = []   # (close_time, bullBreakT, bearBreakT) of this timeframe, for lower timeframes
+        self._hi = 0
+        self.htfBullT = self.htfBearT = None
+
+    # higher-timeframe value as Pine's request.security (no lookahead) sees it: the last HTF candle closed by now
+    def _update_htf(self, close_t):
+        if not self.htf_active:
+            return
+        hb = self.htf_breaks
+        while self._hi < len(hb) and hb[self._hi][0] <= close_t:
+            _, self.htfBullT, self.htfBearT = hb[self._hi]
+            self._hi += 1
+
+    def _check_htf(self, s, d):
+        bt = self.htfBullT if d == 1 else self.htfBearT
+        was = s.htfOk
+        s.htfOk = (not self.htf_active) or (bt is not None and bt + self.htf_ms > s.startTime)
+        if s.state == 4 and s.htfOk and not was:
+            s.validNow = True
+
+    def _try_enter(self, s):
+        if s.htfOk:
+            s.entryNow = True
+        s.state = 0
+
+    def _step_ob(self, s, d, i, t, h, l, c, h1, l1, c1, l2, trendOk):
+        s.validNow = s.entryNow = False
+        rr = self.s.rr
+        if s.state >= 1 and c < s.bot:
+            s.state = 0
+        elif s.state >= 1 and i - s.startBar > self.s.max_bars:
+            s.state = 0
+        elif s.state == 1:
+            if h > s.moveHi:
+                s.moveHi, s.moveBar = h, i
+            if l < l1:
+                s.state = 2
+                s.corrLow, s.corrBar = l, i
+        elif s.state == 2:
+            if c > s.moveHi:
+                s.bosLvl, s.bosBar = s.moveHi, s.moveBar
+                s.recLow, s.recBar = s.corrLow, s.corrBar
+                s.moveHi, s.moveBar = h, i
+                s.state = 3
+            elif l < s.corrLow:
+                s.corrLow, s.corrBar = l, i
+        elif s.state == 3:
+            if h > s.moveHi:
+                s.moveHi, s.moveBar = h, i
+            if l < s.recLow:
+                if trendOk:
+                    s.state = 4
+                    s.validNow = True
+                    inside = s.bot < s.recLow < s.top
+                    s.entry = s.recLow if inside else s.top
+                    s.sl = s.bot
+                    s.counter = self.st.trend != d
+                    s.tp = s.entry + (self.s.ct_rr if s.counter else rr) * (s.entry - s.sl)
+                    self._check_htf(s, d)
+                    if l <= s.entry:
+                        self._try_enter(s)
+                else:
+                    s.state = 0
+        elif s.state == 4:
+            self._check_htf(s, d)
+            if l <= s.entry:
+                self._try_enter(s)
+        if s.state == 0 and l1 < l2 and c1 >= l2 and c > h1:
+            s.state = 1
+            s.top, s.bot = h1, l1
+            s.startBar = i - 1
+            s.startTime = t - self.tf_ms
+            s.moveHi, s.moveBar = max(h, h1), i
+
+    def _step_of(self, s, d, i, t, h, l, c, swH, swL, pivBar, lowN, pivLow, trendOk):
+        s.validNow = s.entryNow = False
+        rr = self.s.rr
+        if s.state == 1:
+            if l < s.bot or i - s.startBar > self.s.max_bars:
+                s.state = 0
+            else:
+                if l < s.corrLow:
+                    s.corrLow, s.corrBar = l, i
+                if l < s.mLow:
+                    s.pullOk = True
+                if c > s.top:
+                    if trendOk and s.pullOk:
+                        s.state = 4
+                        s.validNow = True
+                        s.entry = s.top
+                        s.sl = s.corrLow
+                        s.counter = self.st.trend != d
+                        s.tp = s.entry + (self.s.ct_rr if s.counter else rr) * (s.entry - s.sl)
+                        self._check_htf(s, d)
+                    else:
+                        s.state = 0
+        elif s.state == 4:
+            if i - s.startBar > self.s.max_bars:
+                s.state = 0
+            else:
+                self._check_htf(s, d)
+                if l <= s.entry:
+                    self._try_enter(s)
+        if swL is not None:
+            s.swLow, s.swLowBar = swL, pivBar
+        if swH is not None:
+            beyondMain = s.state == 4
+            if ((s.state in (0, 1) or beyondMain) and s.swLow is not None and s.swLowBar < pivBar
+                    and s.prevHigh is not None and swH > s.prevHigh):
+                s.state = 1
+                s.top, s.bot = swH, s.swLow
+                s.startBar = pivBar
+                s.startTime = t - self.s.piv_len * self.tf_ms
+                s.corrLow, s.corrBar = lowN, i
+                s.mLow = pivLow
+                s.pullOk = lowN < pivLow
+            s.prevHigh = swH
+
+    def run(self, candles):
+        """Replays all candles. Returns the list of events."""
+        P = self.s.piv_len
+        events = []
+        H = [k.h for k in candles]
+        L = [k.l for k in candles]
+        for i, k in enumerate(candles):
+            close_t = k.t + self.tf_ms
+            st = self.st
+            st.step(i, k.h, k.l, k.c)
+            # higher-timeframe break times (this timeframe's own, for lower timeframes to read)
+            if ((st.dbNow or st.dfNow) and st.trend == 1) or (st.ctNow and st.ctDir == 1):
+                self.bullBreakT = k.t
+            if ((st.dbNow or st.dfNow) and st.trend == -1) or (st.ctNow and st.ctDir == -1):
+                self.bearBreakT = k.t
+            self.breaks.append((close_t, self.bullBreakT, self.bearBreakT))
+            self._update_htf(close_t)
+            # pivots (ta.pivothigh / ta.pivotlow with pivLen candles each side)
+            pH = pL = None
+            if i >= 2 * P:
+                cidx = i - P
+                win_h = H[i - 2 * P:i + 1]
+                win_l = L[i - 2 * P:i + 1]
+                if H[cidx] == max(win_h) and all(x < H[cidx] for x in H[i - 2 * P:cidx]):
+                    pH = H[cidx]
+                if L[cidx] == min(win_l) and all(x > L[cidx] for x in L[i - 2 * P:cidx]):
+                    pL = L[cidx]
+            if i <= 2:
+                continue
+            ct = self.s.use_counter
+            buyOk = (not self.s.with_trend_only) or st.trend == 1 or (ct and st.ctDir == 1)
+            sellOk = (not self.s.with_trend_only) or st.trend == -1 or (ct and st.ctDir == -1)
+            if ct and st.ctNow:
+                events.append(Event(k.t, close_t, "counter-trade", "confirmed", st.ctDir, st.ctX, None, None, True))
+            if st.dbNow and st.trend == 1 and 1 <= self.obBuy.state <= 3 and self.obBuy.startBar < st.dbFromBar:
+                self.obBuy.state = 0
+            if st.dbNow and st.trend == -1 and 1 <= self.obSell.state <= 3 and self.obSell.startBar < st.dbFromBar:
+                self.obSell.state = 0
+            c0, c1, c2 = candles[i], candles[i - 1], candles[i - 2]
+            hiN = max(H[max(0, i - P + 1):i + 1])
+            loN = min(L[max(0, i - P + 1):i + 1])
+            pBar = i - P
+            self._step_ob(self.obBuy, 1, i, k.t, c0.h, c0.l, c0.c, c1.h, c1.l, c1.c, c2.l, buyOk)
+            self._step_ob(self.obSell, -1, i, k.t, -c0.l, -c0.h, -c0.c, -c1.l, -c1.h, -c1.c, -c2.h, sellOk)
+            self._step_of(self.ofBuy, 1, i, k.t, c0.h, c0.l, c0.c, pH, pL, pBar, loN,
+                          L[i - P] if i >= P else None, buyOk)
+            self._step_of(self.ofSell, -1, i, k.t, -c0.l, -c0.h, -c0.c,
+                          None if pL is None else -pL, None if pH is None else -pH, pBar, -hiN,
+                          -H[i - P] if i >= P else None, sellOk)
+            for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
+                if s.entryNow:
+                    events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter))
+                elif s.validNow and s.htfOk:
+                    events.append(Event(k.t, close_t, s.kind, "ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter))
+        return events
+
+    def status(self):
+        st = self.st
+        return {"trend": "bullish" if st.trend == 1 else "bearish", "ext": st.extP, "confirmed": st.confirmed,
+                "rec": st.recP if st.recSet else None, "prot": st.protP}
