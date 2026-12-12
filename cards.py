@@ -176,6 +176,15 @@ class Cards:
             self._ping(c, f"📍 Price is at the entry of {you}{label(c)} {fmt(c['entry'])} now.")
         # anything else (the same stage again) is a repeat: nothing to send
 
+    def block(self, tf, ev, why):
+        """Rulebook 9: the setup goes against the trend or where price is coming from. No new card;
+        a card already waiting for price is cancelled."""
+        c = self.cards.get(card_id(tf, ev))
+        if c is not None and c["stage"] == "ready":
+            c["stage"] = "filtered"
+            c["log"].append([ev.close_t, f"⛔ Cancelled: {why}"])
+            self._edit(c)
+
     def apply_user(self, flags):
         """Taps / messages remembered by the reply helper: id -> in / out / skip."""
         for i, v in (flags or {}).items():

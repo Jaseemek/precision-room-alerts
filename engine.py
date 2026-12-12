@@ -366,6 +366,8 @@ class Engine:
         self.breaks = []   # (close_time, bullBreakT, bearBreakT) of this timeframe, for lower timeframes
         self._hi = 0
         self.htfBullT = self.htfBearT = None
+        self.trends = []   # (close_time, structure trend) per candle, for the context filter
+        self.taps = []     # (close_time, d, kind, entry): zones price reached (setup entries), for the context filter
 
     # higher-timeframe value as Pine's request.security (no lookahead) sees it: the last HTF candle closed by now
     def _update_htf(self, close_t):
@@ -524,6 +526,7 @@ class Engine:
             if ((st.dbNow or st.dfNow) and st.trend == -1) or (st.ctNow and st.ctDir == -1):
                 self.bearBreakT = k.t
             self.breaks.append((close_t, self.bullBreakT, self.bearBreakT))
+            self.trends.append((close_t, st.trend))
             self._update_htf(close_t)
             # pivots (ta.pivothigh / ta.pivotlow with pivLen candles each side)
             pH = pL = None
@@ -558,6 +561,7 @@ class Engine:
             self._step_of(self.ofSell, -1, i, k.t, -c0.l, -c0.h, -c0.c, self.legSell, sellOk)
             for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
                 if s.entryNow:
+                    self.taps.append((close_t, d, s.kind, d * s.entry))
                     events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 elif s.earlyEntryNow:
                     events.append(Event(k.t, close_t, s.kind, "early entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
@@ -586,3 +590,50 @@ class Engine:
         return {"trend": "bullish" if st.trend == 1 else "bearish", "ext": st.extP, "confirmed": st.confirmed,
                 "rec": st.recP if st.recSet else None, "prot": st.protP, "swIdm": st.swIdmP if st.swSet else None,
                 "ctPhase": st.ctPhase, "ctDir": st.ctDir, "ctX": st.ctX, "setups": setups}
+
+
+# ───────────── Context: where price is coming from (rulebook 9) ─────────────
+CTX_TFS = {"5m": 1, "15m": 2, "1H": 3}   # timeframes whose zones count as "where price is coming from"
+ORIGIN_MS = 8 * 3600 * 1000              # a zone price reached in the last 8 hours
+TREND_TF = "1H"                          # every setup must agree with the 1H structure
+
+
+def _hm(ms):
+    from datetime import datetime, timezone, timedelta
+    return datetime.fromtimestamp(ms / 1000, timezone(timedelta(hours=5, minutes=30))).strftime("%H:%M")
+
+
+def _last_before(rows, t):
+    """The last row whose close time is before t."""
+    lo, hi = 0, len(rows)
+    while lo < hi:
+        m = (lo + hi) // 2
+        if rows[m][0] < t:
+            lo = m + 1
+        else:
+            hi = m
+    return rows[lo - 1] if lo else None
+
+
+def context_block(tf, d, t, engines):
+    """Rulebook 9. None when the setup respects the context, else (rule, text) saying why it is filtered.
+    tf: the setup's timeframe; d: 1 buy / -1 sell; t: the event's close time; engines: tf -> Engine (already run)."""
+    if tf not in CTX_TFS:
+        return None
+    side = "buy" if d == 1 else "sell"
+    tr = engines.get(TREND_TF)
+    row = _last_before(tr.trends, t + 1) if tr else None
+    if row and row[1] != d:
+        return ("9.1", f"{TREND_TF} structure is {'bearish' if d == 1 else 'bullish'}: no {side}s against it")
+    last = None
+    for k, r in CTX_TFS.items():
+        if r < CTX_TFS[tf] or k not in engines:
+            continue
+        x = _last_before(engines[k].taps, t)
+        if x and t - x[0] <= ORIGIN_MS and (last is None or x[0] > last[1][0]):
+            last = (k, x)
+    if last and last[1][1] == -d:
+        k, (tt, dd, kind, entry) = last
+        return ("9.2", f"price is coming from a {k} {'buy' if dd == 1 else 'sell'} "
+                       f"{'OB' if kind == 'order block' else 'order flow'} ({entry:,.2f}, reached {_hm(tt)}): no {side}s for 8 hours after it")
+    return None

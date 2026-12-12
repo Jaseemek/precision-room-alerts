@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from engine import Candle, Engine, Settings
+from engine import context_block, Candle, Engine, Settings
 from cards import Cards, tg
 
 SYMBOL = "XAUUSD"
@@ -150,6 +150,8 @@ def why_lines(tf, kind, d, counter, w):
     elif kind == "order flow" and "b" in w:
         out.append(f"✓ Order flow: {'low' if up else 'high'} A {fmt(w['a'])} made {'high' if up else 'low'} B {fmt(w['b'])}; "
                    f"pullback to C {fmt(w['c'])} held {'above' if up else 'below'} A; then a body closed {'above' if up else 'below'} B")
+    if w.get("ctx"):
+        out.append(f"✓ 1H structure is {'bullish' if up else 'bearish'} and price is not coming from a {'sell' if up else 'buy'} zone (rule 9)")
     if tf in HTF_FOR:
         if w.get("htfOk", True):
             out.append(f"✓ {HTF_FOR[tf]} broke in the same direction")
@@ -188,7 +190,13 @@ def message(tf, ev):
 
 # ───────────── Chat: understand the question, answer from the latest reading ─────────────
 def build_view(engines, price, close_t):
-    return {"price": price, "t": close_t, "tfs": {tf: engines[tf].status() for tf in TF_ORDER if tf in engines}}
+    tfs = {tf: engines[tf].status() for tf in TF_ORDER if tf in engines}
+    for tf, st in tfs.items():
+        for z in st["setups"]:
+            if z["stage"] == "valid":
+                blk = context_block(tf, z["d"], close_t, engines)
+                z["blocked"] = blk[1] if blk else None
+    return {"price": price, "t": close_t, "tfs": tfs}
 
 
 def parse(text):
@@ -269,6 +277,8 @@ def _setups(tf, st, side, with_why):
             early = "" if z["htfOk"] else " · early, 15m not broken"
             block = [f"{'🟢' if up else '🔴'} {tf} {s} {k}{ct}{early}",
                      plan_line(z["d"], z["entry"], z["sl"], z["tp"], z["counter"], z["kind"])]
+            if z.get("blocked"):
+                block.append(f"⛔ Filtered, no alert: {z['blocked']}")
             if with_why:
                 block += why_lines(tf, z["kind"], z["d"], z["counter"], dict(z.get("why") or {}, htfOk=z["htfOk"]))
             out.append("\n".join(block))
@@ -486,7 +496,13 @@ def main():
                         send(message(tf, ev))
                         sent += 1
                 else:
-                    cards.on_event(tf, ev)
+                    blk = context_block(tf, ev.d, ev.close_t, engines)   # rulebook 9: respect the trend and where price is coming from
+                    if blk:
+                        cards.block(tf, ev, blk[1])
+                    else:
+                        if tf in ("5m", "15m", "1H"):
+                            ev.why = dict(ev.why or {}, ctx=True)
+                        cards.on_event(tf, ev)
         state[tf] = max(last_close, seen)
         print(f"{tf}: {len(candles)} candles, last closed {datetime.fromtimestamp(last_close/1000, IST):%d %b %H:%M IST}, "
               f"structure {eng.status()['trend']}, {len(events)} events in history")
