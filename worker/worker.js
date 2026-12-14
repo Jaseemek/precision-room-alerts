@@ -3,6 +3,42 @@
 // GitHub bot uploads after every 5-minute candle close (same rules, same numbers).
 // Secrets (set with `wrangler secret put`): WORKER_KEY, TG_SECRET, CHAT_ID, TELEGRAM_TOKEN (to update the buttons).
 
+import { PERSONA, METHOD } from "./mentor.js";
+
+// ───────────── The mentor: free-text replies from Workers AI (free plan: about 10,000 neurons a day) ─────────────
+const MODELS = ["@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct-fast"];
+
+function liveChart(data) {
+  const a = data.answers || {};
+  const when = new Date(data.t).toLocaleString("en-GB", { timeZone: "Asia/Kolkata", weekday: "short", hour: "2-digit", minute: "2-digit" });
+  const now = new Date().toLocaleString("en-GB", { timeZone: "Asia/Kolkata", weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const parts = [`Time now: ${now} IST. Last 5m close: ${when} IST. Gold ${data.price}.`];
+  for (const k of ["full|all|any", "setups|all|any", "counter|all|any", "levels|all|any"]) if (a[k]) parts.push(a[k]);
+  const open = Object.values(data.cards || {}).filter((c) => OPEN.includes(c.stage));
+  if (open.length) parts.push("Open setup cards: " + open.map((c) => `${c.label} (${c.stage}) entry ${fmt(c.entry)} SL ${fmt(c.sl)} TP ${fmt(c.tp)}`).join("; "));
+  return parts.join("\n\n").slice(0, 9000);
+}
+
+async function mentor(text, data, user, env) {
+  const hist = JSON.parse((await env.KV.get("chat")) || "[]").slice(-8);
+  const mine = Object.values(data.cards || {}).filter((c) => user[c.id] === "in" && OPEN.includes(c.stage)).map((c) => c.label);
+  const system = `${PERSONA}\n\n${METHOD}\n\nLIVE CHART (from the bot, the only source of prices):\n${liveChart(data)}` +
+    (mine.length ? `\n\nThe trader told you they're in: ${mine.join(", ")}.` : "");
+  const messages = [{ role: "system", content: system }, ...hist, { role: "user", content: text }];
+  for (const model of MODELS) {
+    try {
+      const r = await env.AI.run(model, { messages, max_tokens: 350, temperature: 0.6 });
+      const out = String(r.response || "").trim();
+      if (out) {
+        hist.push({ role: "user", content: text }, { role: "assistant", content: out });
+        await env.KV.put("chat", JSON.stringify(hist.slice(-8)), { expirationTtl: 6 * 3600 });
+        return out;
+      }
+    } catch (e) { console.log("mentor", model, String(e)); }
+  }
+  return null;
+}
+
 function parse(text) {
   const t = text.toLowerCase().trim();
   const pats = [["4H", /\b4\s?h|four hour|\b240\b/], ["1H", /\b1\s?h|(?<!4 )(?<!four )\bhour|\b60\b/], ["15m", /\b15/], ["5m", /(?<!1)\b5\s?m|(?<!\d)5\s?min|five/]];
@@ -147,7 +183,7 @@ async function onTap(q, env) {
 }
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const path = new URL(req.url).pathname;
     if (req.method !== "POST") return new Response("ok");
     if (path === "/update") {
@@ -161,6 +197,14 @@ export default {
       const data = JSON.parse((await env.KV.get("answers")) || "{}");
       const user = JSON.parse((await env.KV.get("user")) || "{}");
       return Response.json({ keep: data.keep || {}, user });
+    }
+    if (path === "/ask") {
+      // test the mentor without Telegram (same key as /update); does not save to the chat history
+      if (req.headers.get("X-Key") !== env.WORKER_KEY) return new Response("forbidden", { status: 403 });
+      const data = JSON.parse((await env.KV.get("answers")) || "{}");
+      const user = JSON.parse((await env.KV.get("user")) || "{}");
+      const said = await mentor(await req.text(), data, user, { ...env, KV: { get: (k) => env.KV.get(k), put: async () => {} } });
+      return Response.json({ said });
     }
     if (path === "/telegram") {
       if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.TG_SECRET) return new Response("forbidden", { status: 403 });
@@ -178,7 +222,16 @@ export default {
       const user = JSON.parse((await env.KV.get("user")) || "{}");
       const card = await cardMessage(m.text, data, user, env);
       if (card) return Response.json({ method: "sendMessage", chat_id: m.chat.id, ...card });
-      return Response.json({ method: "sendMessage", chat_id: m.chat.id, text: reply(m.text, data.answers) });
+      if (!env.AI || m.text.trim().toLowerCase() === "/quick") {
+        return Response.json({ method: "sendMessage", chat_id: m.chat.id, text: reply(m.text, data.answers) });
+      }
+      // the mentor answers in the background (Telegram doesn't wait); the instant rule-based answer is the fallback
+      ctx.waitUntil((async () => {
+        await tgCall(env, "sendChatAction", { chat_id: m.chat.id, action: "typing" });
+        const said = await mentor(m.text, data, user, env);
+        await tgCall(env, "sendMessage", { chat_id: m.chat.id, text: said || reply(m.text, data.answers) });
+      })());
+      return new Response("ok");
     }
     return new Response("ok");
   },
