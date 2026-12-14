@@ -512,6 +512,14 @@ def main():
         state[tf] = max(last_close, seen)
         print(f"{tf}: last closed {datetime.fromtimestamp(last_close/1000, IST):%d %b %H:%M IST}, "
               f"structure {eng.status()['trend']}, {len(events)} events in history")
+    if c5 and ctx:
+        # a card still waiting for price is cancelled as soon as the bias turns against it (rulebook 9)
+        now = c5[-1].t + 300000
+        for c in list(cards.cards.values()):
+            if c["stage"] == "ready":
+                blk = ctx.block(c["tf"], c["d"], now)
+                if blk:
+                    cards.cancel(c, blk[1], now)
     if c5:
         cards.track(c5)
         cards.prune(c5[-1].t + 300000)

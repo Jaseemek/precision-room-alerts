@@ -181,9 +181,12 @@ class Cards:
         a card already waiting for price is cancelled."""
         c = self.cards.get(card_id(tf, ev))
         if c is not None and c["stage"] == "ready":
-            c["stage"] = "filtered"
-            c["log"].append([ev.close_t, f"⛔ Cancelled: {why}"])
-            self._edit(c)
+            self.cancel(c, why, ev.close_t)
+
+    def cancel(self, c, why, t):
+        c["stage"] = "filtered"
+        c["log"].append([t, f"⛔ Cancelled: {why}"])
+        self._edit(c)
 
     def apply_user(self, flags):
         """Taps / messages remembered by the reply helper: id -> in / out / skip."""
