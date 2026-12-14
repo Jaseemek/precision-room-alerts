@@ -27,6 +27,9 @@ class Settings:
     max_bars: int = 96
     piv_len: int = 3
     use_htf: bool = True
+    ob_takeover: bool = False  # rule 3.6: a newer OB with its own BOS replaces one still waiting for its IDM
+    stale_r: float = 3.0       # rule 3.6: the old OB is stale once price ran this many R past it
+    sweep_piv: int = 3         # rule 3d.2: swing length for the liquidity lows / highs (0 = rule off)
 
 
 @dataclass
@@ -362,6 +365,10 @@ class Engine:
         self.obBuy, self.obSell = Setup("order block"), Setup("order block")
         self.ofBuy, self.ofSell = Setup("order flow"), Setup("order flow")
         self.legBuy, self.legSell = Leg(), Leg()
+        self.obBuy2, self.obSell2 = (Setup("order block"), []), (Setup("order block"), [])   # rule 3.6: (scout, candidates)
+        self.openL, self.openH = [], []   # rule 3d.2: swing lows / highs not taken yet: (price, bar)
+        self.sweptLBar = self.sweptHBar = None
+        self.voidSell = self.voidBuy = 0  # rule 3d.2: candles left in which the next new setup is liquidity
         self.bullBreakT = self.bearBreakT = None
         self.breaks = []   # (close_time, bullBreakT, bearBreakT) of this timeframe, for lower timeframes
         self._hi = 0
@@ -459,6 +466,76 @@ class Engine:
                 elif l < s.pBot or i - s.pBar >= OB_WAIT:
                     s.pBar = None
 
+    def _step_candidate(self, m, cand, d, waiting, a):
+        """Rule 3.6 (Dec 14 2026): while an OB waits for its BOS / IDM (states 1-3), newer OB candles are followed too.
+        Once a newer one's move has body-closed past the old move's extreme (rule 3.1) and made its own BOS, it
+        replaces the old one, which is stale. If several make the BOS on the same candle, the newest wins: it is the
+        candle the move came from."""
+        scout, cands = getattr(self, cand)
+        # only an OB that is stale: price already ran past where its 1:3 target would be, without its IDM
+        stale = m.moveHi is not None and m.moveHi - m.top >= self.s.stale_r * (m.top - m.bot)
+        if not (waiting and 1 <= m.state <= 3 and (stale or self.s.stale_r == 0)):
+            setattr(self, cand, (Setup("order block"), []))
+            return
+        for c in cands:
+            self._step_ob(c, d, *a)
+            if c.state >= 1 and a[4] > c.prevHigh:   # a[4] = this close (buy space)
+                c.pullOk = True
+        self._step_ob(scout, d, *a)
+        if scout.state >= 1:
+            scout.prevHigh, scout.pullOk = m.moveHi, False   # the old move's extreme when the new OB started
+            cands.append(scout)
+            scout = Setup("order block")
+        cands = [c for c in cands if 1 <= c.state <= 3][-6:]   # dead ones and ones valid without the break (fake) go
+        # rule 3d.2: an OB whose break comes on a candle that takes older liquidity is itself liquidity
+        sw = self.nowL if d == -1 else self.nowH
+        for c in cands:
+            if c.state == 3 and c.bosBar is not None and sw is not None and sw < c.startBar and c.recBar is not None:
+                if getattr(c, "_bosI", None) is None:
+                    c.state = 0
+        for c in cands:
+            if c.state == 3 and getattr(c, "_bosI", None) is None:
+                c._bosI = a[0]
+        cands = [c for c in cands if 1 <= c.state <= 3]
+        won = [c for c in cands if c.state == 3 and c.pullOk]
+        if won:
+            w = max(won, key=lambda c: c.startBar)
+            setattr(self, "obBuy" if d == 1 else "obSell", w)
+            cands = [c for c in cands if c.startBar > w.startBar]
+            for c in cands:
+                c.prevHigh, c.pullOk = w.moveHi, False
+        setattr(self, cand, (scout, cands))
+
+    def _sweeps(self, i, h, l, pH, pL, P):
+        """Rule 3d.2 (Dec 14 2026): price taking out an older swing low (sell-side liquidity) makes the nearest
+        sell setup liquidity for the bounce: it is not traded. Buy-side liquidity is the mirror."""
+        if pL is not None:
+            self.openL.append((pL, i - P))
+        if pH is not None:
+            self.openH.append((pH, i - P))
+        bl = [b for p, b in self.openL if p > l]
+        bh = [b for p, b in self.openH if p < h]
+        self.openL = [x for x in self.openL if x[0] <= l][-60:]
+        self.openH = [x for x in self.openH if x[0] >= h][-60:]
+        if bl:
+            self.voidSell, self.sweptLBar = 3, min(bl)
+            self.nowL = min(bl)
+        if bh:
+            self.voidBuy, self.sweptHBar = 3, min(bh)
+            self.nowH = min(bh)
+
+    def _void(self, d):
+        """Void the nearest setup of direction d that is valid now (state 4), or the next one to become valid."""
+        # only liquidity from before the setup started counts (an order flow's own B is not outside liquidity)
+        sb = self.sweptHBar if d == 1 else self.sweptLBar
+        sts = [s for s in ((self.obBuy, self.ofBuy) if d == 1 else (self.obSell, self.ofSell)) if s.state == 4 and sb < s.startBar]
+        if not sts:
+            return False
+        s = max(sts, key=lambda x: x.entry)   # buy space: the highest entry is the nearest to price
+        s.state = 0
+        s.validNow = s.entryNow = s.earlyEntryNow = False
+        return True
+
     def _of_forming(self, s, d, i, h, l, c, trendOk):
         """Order flow still forming (state 1): kill it, sweep B, or validate it on a body close past B."""
         rr = self.s.rr
@@ -543,6 +620,14 @@ class Engine:
                     pH = H[cidx]
                 if L[cidx] == min(win_l) and all(x > L[cidx] for x in L[i - 2 * P:cidx]):
                     pL = L[cidx]
+            SP = self.s.sweep_piv
+            sH = sL = None
+            if SP and i >= 2 * SP:
+                cj = i - SP
+                if H[cj] == max(H[i - 2 * SP:i + 1]) and all(x < H[cj] for x in H[i - 2 * SP:cj]):
+                    sH = H[cj]
+                if L[cj] == min(L[i - 2 * SP:i + 1]) and all(x > L[cj] for x in L[i - 2 * SP:cj]):
+                    sL = L[cj]
             if pH is not None:
                 self.pivH = (self.pivH + [pH])[-60:]
             if pL is not None:
@@ -562,12 +647,25 @@ class Engine:
             hiN = max(H[max(0, i - P + 1):i + 1])
             loN = min(L[max(0, i - P + 1):i + 1])
             pBar = i - P
-            self._step_ob(self.obBuy, 1, i, k.t, c0.h, c0.l, c0.c, c1.h, c1.l, c1.c, c2.l, buyOk)
-            self._step_ob(self.obSell, -1, i, k.t, -c0.l, -c0.h, -c0.c, -c1.l, -c1.h, -c1.c, -c2.h, sellOk)
+            self.nowL = self.nowH = None
+            if self.s.sweep_piv:
+                self._sweeps(i, k.h, k.l, sH, sL, SP)
+            argsB = (i, k.t, c0.h, c0.l, c0.c, c1.h, c1.l, c1.c, c2.l, buyOk)
+            argsS = (i, k.t, -c0.l, -c0.h, -c0.c, -c1.l, -c1.h, -c1.c, -c2.h, sellOk)
+            for m, cand, d, a in ((self.obBuy, "obBuy2", 1, argsB), (self.obSell, "obSell2", -1, argsS)):
+                waiting = 1 <= m.state <= 3
+                self._step_ob(m, d, *a)
+                if self.s.ob_takeover:
+                    self._step_candidate(m, cand, d, waiting, a)
             self.legBuy.step(i, k.t, c0.h, c0.l)
             self.legSell.step(i, k.t, -c0.l, -c0.h)
             self._step_of(self.ofBuy, 1, i, k.t, c0.h, c0.l, c0.c, self.legBuy, buyOk)
             self._step_of(self.ofSell, -1, i, k.t, -c0.l, -c0.h, -c0.c, self.legSell, sellOk)
+            if self.s.sweep_piv:
+                if self.voidSell > 0:
+                    self.voidSell = 0 if self._void(-1) else self.voidSell - 1
+                if self.voidBuy > 0:
+                    self.voidBuy = 0 if self._void(1) else self.voidBuy - 1
             for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
                 if s.entryNow:
                     self.taps.append((close_t, d, s.kind, d * s.entry, d * s.sl, self._target(d, d * s.entry)))
