@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from engine import context_block, Candle, Engine, Settings
+from engine import Context, Candle, Engine, Settings
 from cards import Cards, tg
 
 SYMBOL = "XAUUSD"
@@ -151,7 +151,7 @@ def why_lines(tf, kind, d, counter, w):
         out.append(f"✓ Order flow: {'low' if up else 'high'} A {fmt(w['a'])} made {'high' if up else 'low'} B {fmt(w['b'])}; "
                    f"pullback to C {fmt(w['c'])} held {'above' if up else 'below'} A; then a body closed {'above' if up else 'below'} B")
     if w.get("ctx"):
-        out.append(f"✓ 1H structure is {'bullish' if up else 'bearish'} and price is not coming from a {'sell' if up else 'buy'} zone (rule 9)")
+        out.append(f"✓ {w['ctx']} (rule 9)" if isinstance(w["ctx"], str) else f"✓ The bias agrees (rule 9)")
     if tf in HTF_FOR:
         if w.get("htfOk", True):
             out.append(f"✓ {HTF_FOR[tf]} broke in the same direction")
@@ -189,14 +189,14 @@ def message(tf, ev):
 
 
 # ───────────── Chat: understand the question, answer from the latest reading ─────────────
-def build_view(engines, price, close_t):
+def build_view(engines, price, close_t, ctx=None):
     tfs = {tf: engines[tf].status() for tf in TF_ORDER if tf in engines}
     for tf, st in tfs.items():
         for z in st["setups"]:
-            if z["stage"] == "valid":
-                blk = context_block(tf, z["d"], close_t, engines)
+            if z["stage"] == "valid" and ctx:
+                blk = ctx.block(tf, z["d"], close_t)
                 z["blocked"] = blk[1] if blk else None
-    return {"price": price, "t": close_t, "tfs": tfs}
+    return {"price": price, "t": close_t, "tfs": tfs, "bias": ctx.bias(close_t) if ctx else None}
 
 
 def parse(text):
@@ -309,6 +309,7 @@ def answer(intent, tf, side, view):
     V = view["tfs"]
     tfs = list(V) if tf == "all" else [tf]
     price = f"Gold {fmt(view['price'])} · last close {hhmm(view['t'])}"
+    head = f"🧭 {view['bias']}\n\n" if view.get("bias") else ""
     if intent == "thanks":
         return "👍"
     if intent == "help":
@@ -333,18 +334,18 @@ def answer(intent, tf, side, view):
         if intent == "why":
             blocks = [b for b in blocks if not b.startswith("⏳")]
         if not blocks:
-            return "\n".join(_none_text(x, V[x], side) for x in tfs) + "\nI'll message you the moment one is valid."
-        return "\n\n".join(blocks)
+            return head + "\n".join(_none_text(x, V[x], side) for x in tfs) + "\nI'll message you the moment one is valid."
+        return head + "\n\n".join(blocks)
     if intent == "full":
-        parts = [price] + [_structure_text(x, V[x]) for x in tfs]
+        parts = [price] + ([head.strip()] if head else []) + [_structure_text(x, V[x]) for x in tfs]
         parts += [b for x in tfs for b in _setups(x, V[x], "any", False)]
         return "\n\n".join(parts)
     # summary / greeting
     bias = " · ".join(f"{x} {'↑' if V[x]['trend'] == 'bullish' else '↓'}" for x in V)
-    valid = [b for x in V for b in _setups(x, V[x], "any", False) if not b.startswith("⏳")]
+    valid = [b for x in V for b in _setups(x, V[x], "any", False) if not b.startswith("⏳") and "⛔" not in b]
     tail = (f"{len(valid)} valid setup{'s' if len(valid) != 1 else ''} — ask \"any setup?\"" if valid
             else "No valid setup right now. Ask \"15m?\" or \"levels?\" for details.")
-    return f"{price}\n{bias}\n{tail}"
+    return f"{price}\n{bias}\n{head.strip()}\n{tail}" if head else f"{price}\n{bias}\n{tail}"
 
 
 def reply(text, view):
@@ -461,6 +462,7 @@ def main():
         time.sleep(15)
         c5 = fetch_5m(week_start(2))
     # higher timeframes first, so lower ones can read their breaks
+    runs = []
     for tf in sorted(TIMEFRAMES, key=lambda x: -TIMEFRAMES[x]):
         minutes = TIMEFRAMES[tf]
         if tf == "4H":
@@ -479,7 +481,10 @@ def main():
                      htf_breaks=engines[htf].breaks if htf and htf in engines else None)
         events = eng.run(candles)
         engines[tf] = eng
-        last_close = candles[-1].t + minutes * 60000
+        runs.append((tf, eng, events, candles[-1].t + minutes * 60000))
+    # rulebook 9: the bias, read top-down from every timeframe, before any alert goes out
+    ctx = Context(engines, c5) if c5 else None
+    for tf, eng, events, last_close in runs:
         seen = state.get(tf)
         if seen is None:
             # first run: only what happened on the last closed candle
@@ -491,20 +496,21 @@ def main():
             if ev.close_t > seen:
                 if ev.kind == "counter-trade":
                     k = f"{tf}|{ev.d}|{ev.entry:.2f}"
-                    if k not in ct_sent:
+                    against = ctx is not None and ctx.trend(ev.close_t) not in (0, ev.d)   # rulebook 9.1: no pings against the bias
+                    if k not in ct_sent and not against:
                         ct_sent.append(k)
                         send(message(tf, ev))
                         sent += 1
                 else:
-                    blk = context_block(tf, ev.d, ev.close_t, engines)   # rulebook 9: respect the trend and where price is coming from
+                    blk = ctx.block(tf, ev.d, ev.close_t) if ctx else None   # rulebook 9: respect the bias
                     if blk:
                         cards.block(tf, ev, blk[1])
                     else:
-                        if tf in ("5m", "15m", "1H"):
-                            ev.why = dict(ev.why or {}, ctx=True)
+                        if ctx and tf in ("5m", "15m", "1H"):
+                            ev.why = dict(ev.why or {}, ctx=ctx.bias(ev.close_t))
                         cards.on_event(tf, ev)
         state[tf] = max(last_close, seen)
-        print(f"{tf}: {len(candles)} candles, last closed {datetime.fromtimestamp(last_close/1000, IST):%d %b %H:%M IST}, "
+        print(f"{tf}: last closed {datetime.fromtimestamp(last_close/1000, IST):%d %b %H:%M IST}, "
               f"structure {eng.status()['trend']}, {len(events)} events in history")
     if c5:
         cards.track(c5)
@@ -513,7 +519,7 @@ def main():
         state["rev"] = state.get("rev", 0) + 1
         sent += cards.sent
         state.pop("snapshot", None)
-        state["view"] = build_view(engines, c5[-1].c, c5[-1].t + 300000)
+        state["view"] = build_view(engines, c5[-1].c, c5[-1].t + 300000, ctx)
         answer_messages(state, state["view"])
         keep = {"rev": state["rev"], "cards": state["cards"], "ct_sent": state["ct_sent"],
                 "seen": {tf: state[tf] for tf in TIMEFRAMES if tf in state}}

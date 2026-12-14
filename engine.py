@@ -367,7 +367,8 @@ class Engine:
         self._hi = 0
         self.htfBullT = self.htfBearT = None
         self.trends = []   # (close_time, structure trend) per candle, for the context filter
-        self.taps = []     # (close_time, d, kind, entry): zones price reached (setup entries), for the context filter
+        self.taps = []     # (close_time, d, kind, entry, sl, target): zones price reached (setup entries), for the context filter
+        self.pivH, self.pivL = [], []      # recent swing highs / lows (pivots): a zone's target is the nearest one past its entry (rulebook 9.3)
 
     # higher-timeframe value as Pine's request.security (no lookahead) sees it: the last HTF candle closed by now
     def _update_htf(self, close_t):
@@ -538,6 +539,10 @@ class Engine:
                     pH = H[cidx]
                 if L[cidx] == min(win_l) and all(x > L[cidx] for x in L[i - 2 * P:cidx]):
                     pL = L[cidx]
+            if pH is not None:
+                self.pivH = (self.pivH + [pH])[-60:]
+            if pL is not None:
+                self.pivL = (self.pivL + [pL])[-60:]
             if i <= 2:
                 continue
             ct = self.s.use_counter
@@ -561,7 +566,7 @@ class Engine:
             self._step_of(self.ofSell, -1, i, k.t, -c0.l, -c0.h, -c0.c, self.legSell, sellOk)
             for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
                 if s.entryNow:
-                    self.taps.append((close_t, d, s.kind, d * s.entry))
+                    self.taps.append((close_t, d, s.kind, d * s.entry, d * s.sl, self._target(d, d * s.entry)))
                     events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 elif s.earlyEntryNow:
                     events.append(Event(k.t, close_t, s.kind, "early entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
@@ -570,6 +575,13 @@ class Engine:
                 elif s.validNow:
                     events.append(Event(k.t, close_t, s.kind, "early ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
         return events
+
+    def _target(self, d, entry):
+        """Rulebook 9.3: a zone's target is the recent low (sell) / high (buy): the latest swing past the entry."""
+        for p in reversed(self.pivL if d == -1 else self.pivH):
+            if (p < entry) if d == -1 else (p > entry):
+                return p
+        return None
 
     def status(self):
         st = self.st
@@ -592,15 +604,18 @@ class Engine:
                 "ctPhase": st.ctPhase, "ctDir": st.ctDir, "ctX": st.ctX, "setups": setups}
 
 
-# ───────────── Context: where price is coming from (rulebook 9) ─────────────
-CTX_TFS = {"5m": 1, "15m": 2, "1H": 3}   # timeframes whose zones count as "where price is coming from"
-ORIGIN_MS = 8 * 3600 * 1000              # a zone price reached in the last 8 hours
-TREND_TF = "1H"                          # every setup must agree with the 1H structure
+# ───────────── Context: the bias, as a trader reads it top-down (rulebook 9) ─────────────
+CTX_TFS = {"5m": 1, "15m": 2, "1H": 3, "4H": 4}   # zones on these timeframes count as "where price is coming from"
+SETUP_TFS = ("5m", "15m", "1H")                    # setups the context filter applies to
+TREND_TF = "4H"                                    # 9.1: every setup must agree with the 4H structure
+ORIGIN_CAP = 48 * 3600 * 1000                      # 9.2: a zone stops steering price after 48 hours at most
+FAIL_TFS = ("15m",)                                # 9.4: a 15m zone that fails flips the bias ...
+FAIL_HOLD = 24 * 3600 * 1000                       # ... for 24 hours
 
 
 def _hm(ms):
     from datetime import datetime, timezone, timedelta
-    return datetime.fromtimestamp(ms / 1000, timezone(timedelta(hours=5, minutes=30))).strftime("%H:%M")
+    return datetime.fromtimestamp(ms / 1000, timezone(timedelta(hours=5, minutes=30))).strftime("%a %H:%M")
 
 
 def _last_before(rows, t):
@@ -615,25 +630,93 @@ def _last_before(rows, t):
     return rows[lo - 1] if lo else None
 
 
-def context_block(tf, d, t, engines):
-    """Rulebook 9. None when the setup respects the context, else (rule, text) saying why it is filtered.
-    tf: the setup's timeframe; d: 1 buy / -1 sell; t: the event's close time; engines: tf -> Engine (already run)."""
-    if tf not in CTX_TFS:
+def _fmt(p):
+    return f"{p:,.2f}"
+
+
+class Context:
+    """Rulebook 9, read once per run from every timeframe's engine and the 5m candles.
+    zones: every zone price reached (an OB / order flow entry), with when it stopped steering price:
+    its target (the recent low for a sell zone, high for a buy zone) was taken, or price went through it."""
+    def __init__(self, engines, c5):
+        self.engines = engines
+        self.zones = []
+        T = [k.t for k in c5]
+        for tf in CTX_TFS:
+            if tf not in engines:
+                continue
+            for (t, d, kind, entry, sl, tg) in engines[tf].taps:
+                end = fail = None
+                lo, hi = 0, len(T)
+                while lo < hi:
+                    m = (lo + hi) // 2
+                    if T[m] < t:
+                        lo = m + 1
+                    else:
+                        hi = m
+                for k in c5[lo:]:
+                    e = k.t + 300000
+                    if e - t > ORIGIN_CAP:
+                        end = end or t + ORIGIN_CAP
+                        break
+                    if tg is not None and ((k.l < tg) if d == -1 else (k.h > tg)):
+                        end = end or e
+                        break                                  # the zone did its job
+                    if end is None and ((k.h >= sl) if d == -1 else (k.l <= sl)):
+                        end = e                                # stopped: no longer steering price
+                    if (k.c > sl) if d == -1 else (k.c < sl):
+                        fail = e                               # a body closed through it: it failed
+                        end = end or e
+                        break
+                self.zones.append(dict(t=t, d=d, kind=kind, entry=entry, sl=sl, tg=tg, tf=tf, end=end, fail=fail))
+        self.zones.sort(key=lambda z: z["t"])
+
+    def trend(self, t):
+        e = self.engines.get(TREND_TF)
+        row = _last_before(e.trends, t + 1) if e else None
+        return row[1] if row else 0
+
+    def origin(self, tf, t):
+        """9.2: the last zone (this timeframe or higher) that price reached and that is still steering price."""
+        live = [z for z in self.zones if z["t"] < t and CTX_TFS[z["tf"]] >= CTX_TFS[tf] and (z["end"] is None or t < z["end"])]
+        return live[-1] if live else None
+
+    def failed(self, tf, d, t):
+        """9.4: a zone of this direction (15m, or this timeframe if higher) that failed in the last 24 hours."""
+        for z in reversed(self.zones):
+            if z["d"] == d and z["fail"] and z["tf"] in FAIL_TFS and CTX_TFS[z["tf"]] >= CTX_TFS[tf] \
+                    and z["fail"] < t <= z["fail"] + FAIL_HOLD:
+                return z
         return None
-    side = "buy" if d == 1 else "sell"
-    tr = engines.get(TREND_TF)
-    row = _last_before(tr.trends, t + 1) if tr else None
-    if row and row[1] != d:
-        return ("9.1", f"{TREND_TF} structure is {'bearish' if d == 1 else 'bullish'}: no {side}s against it")
-    last = None
-    for k, r in CTX_TFS.items():
-        if r < CTX_TFS[tf] or k not in engines:
-            continue
-        x = _last_before(engines[k].taps, t)
-        if x and t - x[0] <= ORIGIN_MS and (last is None or x[0] > last[1][0]):
-            last = (k, x)
-    if last and last[1][1] == -d:
-        k, (tt, dd, kind, entry) = last
-        return ("9.2", f"price is coming from a {k} {'buy' if dd == 1 else 'sell'} "
-                       f"{'OB' if kind == 'order block' else 'order flow'} ({entry:,.2f}, reached {_hm(tt)}): no {side}s for 8 hours after it")
-    return None
+
+    def block(self, tf, d, t):
+        """None when the setup agrees with the bias, else (rule, text) saying why it is filtered."""
+        if tf not in SETUP_TFS:
+            return None
+        side = "buy" if d == 1 else "sell"
+        tr = self.trend(t)
+        if tr and tr != d:
+            return ("9.1", f"{TREND_TF} is {'bearish' if d == 1 else 'bullish'}: no {side}s against it")
+        o = self.origin(tf, t)
+        if o and o["d"] == -d:
+            tg = f", target {_fmt(o['tg'])} not taken yet" if o["tg"] is not None else ""
+            return ("9.2", f"price is coming from a {o['tf']} {'buy' if o['d'] == 1 else 'sell'} "
+                           f"{'OB' if o['kind'] == 'order block' else 'order flow'} ({_fmt(o['entry'])}, {_hm(o['t'])}){tg}")
+        f = self.failed(tf, d, t)
+        if f:
+            return ("9.4", f"the {f['tf']} {side} {'OB' if f['kind'] == 'order block' else 'order flow'} at {_fmt(f['entry'])} "
+                           f"failed at {_hm(f['fail'])}: price reversed, no {side}s for 24 hours")
+        return None
+
+    def bias(self, t):
+        """One line for messages: the bias right now, in the trader's words."""
+        tr = self.trend(t)
+        word = "bearish" if tr == -1 else "bullish" if tr == 1 else "unclear"
+        out = f"Bias: {word} ({TREND_TF} {word})"
+        o = self.origin("5m", t)
+        if o:
+            out += (f" · price is coming from the {o['tf']} {'sell' if o['d'] == -1 else 'buy'} "
+                    f"{'OB' if o['kind'] == 'order block' else 'order flow'} {_fmt(o['entry'])}")
+            if o["tg"] is not None:
+                out += f", next target {'the low' if o['d'] == -1 else 'the high'} {_fmt(o['tg'])}"
+        return out
