@@ -607,10 +607,14 @@ class Engine:
 # ───────────── Context: the bias, as a trader reads it top-down (rulebook 9) ─────────────
 CTX_TFS = {"5m": 1, "15m": 2, "1H": 3, "4H": 4}   # zones on these timeframes count as "where price is coming from"
 SETUP_TFS = ("5m", "15m", "1H")                    # setups the context filter applies to
-TREND_TF = "4H"                                    # 9.1: every setup must agree with the 4H structure
+TREND_TF = "4H"                                    # 9.1: the 4H structure (shown in the context line)
+# Switched off after the replay on clean data (Dec 14 2026, weekend filler candles removed): the trend, origin and
+# failed-zone filters blocked more winners than losers. Rule 8.5 (counter-trades under an unbroken zone) stays.
+USE_TREND = USE_ORIGIN = USE_FAILED = False
 ORIGIN_CAP = 48 * 3600 * 1000                      # 9.2: a zone stops steering price after 48 hours at most
 FAIL_TFS = ("15m",)                                # 9.4: a 15m zone that fails flips the bias ...
 FAIL_HOLD = 24 * 3600 * 1000                       # ... for 24 hours
+WALL_DAYS = 5 * 24 * 3600 * 1000                   # 8.5: an unbroken opposite zone reached in the last 5 days caps counter-trades
 
 
 def _hm(ms):
@@ -668,7 +672,15 @@ class Context:
                         fail = e                               # a body closed through it: it failed
                         end = end or e
                         break
-                self.zones.append(dict(t=t, d=d, kind=kind, entry=entry, sl=sl, tg=tg, tf=tf, end=end, fail=fail))
+                # 8.5: when a body first closed through the zone (its stop), whatever happened to its target
+                broken = None
+                for k in c5[lo:]:
+                    if k.t + 300000 - t > WALL_DAYS:
+                        break
+                    if (k.c > sl) if d == -1 else (k.c < sl):
+                        broken = k.t + 300000
+                        break
+                self.zones.append(dict(t=t, d=d, kind=kind, entry=entry, sl=sl, tg=tg, tf=tf, end=end, fail=fail, broken=broken))
         self.zones.sort(key=lambda z: z["t"])
 
     def trend(self, t):
@@ -689,34 +701,65 @@ class Context:
                 return z
         return None
 
-    def block(self, tf, d, t):
+    def wall(self, tf, d, t, price):
+        """8.5: an opposite zone (this timeframe or higher) that price reached in the last 5 days and that no body has
+        closed through yet, still on the far side of price: a counter-trade toward it is only a retrace into it."""
+        best = None
+        for z in self.zones:
+            if z["d"] != -d or z["t"] >= t or t - z["t"] > WALL_DAYS or CTX_TFS[z["tf"]] < CTX_TFS.get(tf, 0):
+                continue
+            if z["broken"] is not None and z["broken"] <= t:
+                continue
+            if (z["sl"] > price) if d == 1 else (z["sl"] < price):
+                if best is None or abs(z["sl"] - price) < abs(best["sl"] - price):
+                    best = z
+        return best
+
+    def counter_block(self, tf, d, t, price):
+        """8.5 for counter-trade confirmations and counter-trend setups: None, or (rule, text)."""
+        w = self.wall(tf, d, t, price)
+        if w:
+            side = "buy" if d == 1 else "sell"
+            return ("8.5", f"the {w['tf']} {'sell' if w['d'] == -1 else 'buy'} {'OB' if w['kind'] == 'order block' else 'order flow'} "
+                           f"({_fmt(w['entry'])}, stop {_fmt(w['sl'])}) is still unbroken {'above' if d == 1 else 'below'}: "
+                           f"this counter {side} is only a retrace into it")
+        return None
+
+    def block(self, tf, d, t, counter=False, price=None):
         """None when the setup agrees with the bias, else (rule, text) saying why it is filtered."""
         if tf not in SETUP_TFS:
             return None
         side = "buy" if d == 1 else "sell"
         tr = self.trend(t)
-        if tr and tr != d:
+        if USE_TREND and tr and tr != d:
             return ("9.1", f"{TREND_TF} is {'bearish' if d == 1 else 'bullish'}: no {side}s against it")
-        o = self.origin(tf, t)
+        o = self.origin(tf, t) if USE_ORIGIN else None
         if o and o["d"] == -d:
             tg = f", target {_fmt(o['tg'])} not taken yet" if o["tg"] is not None else ""
             return ("9.2", f"price is coming from a {o['tf']} {'buy' if o['d'] == 1 else 'sell'} "
                            f"{'OB' if o['kind'] == 'order block' else 'order flow'} ({_fmt(o['entry'])}, {_hm(o['t'])}){tg}")
-        f = self.failed(tf, d, t)
+        if counter and price is not None:
+            cb = self.counter_block(tf, d, t, price)
+            if cb:
+                return cb
+        f = self.failed(tf, d, t) if USE_FAILED else None
         if f:
             return ("9.4", f"the {f['tf']} {side} {'OB' if f['kind'] == 'order block' else 'order flow'} at {_fmt(f['entry'])} "
                            f"failed at {_hm(f['fail'])}: price reversed, no {side}s for 24 hours")
         return None
 
-    def bias(self, t):
-        """One line for messages: the bias right now, in the trader's words."""
+    def bias(self, t, price=None):
+        """One line for messages: what a trader would look at, the unbroken zones on each side of price (rule 8.5)."""
+        if price is None:
+            return None
+        parts = []
+        up, dn = self.wall("5m", 1, t, price), self.wall("5m", -1, t, price)
+        if up:
+            parts.append(f"above: {up['tf']} sell {'OB' if up['kind'] == 'order block' else 'order flow'} {_fmt(up['entry'])} "
+                         f"(unbroken until a close above {_fmt(up['sl'])})")
+        if dn:
+            parts.append(f"below: {dn['tf']} buy {'OB' if dn['kind'] == 'order block' else 'order flow'} {_fmt(dn['entry'])} "
+                         f"(unbroken until a close below {_fmt(dn['sl'])})")
         tr = self.trend(t)
-        word = "bearish" if tr == -1 else "bullish" if tr == 1 else "unclear"
-        out = f"Bias: {word} ({TREND_TF} {word})"
-        o = self.origin("5m", t)
-        if o:
-            out += (f" · price is coming from the {o['tf']} {'sell' if o['d'] == -1 else 'buy'} "
-                    f"{'OB' if o['kind'] == 'order block' else 'order flow'} {_fmt(o['entry'])}")
-            if o["tg"] is not None:
-                out += f", next target {'the low' if o['d'] == -1 else 'the high'} {_fmt(o['tg'])}"
-        return out
+        head = f"{TREND_TF} {'bullish' if tr == 1 else 'bearish' if tr == -1 else '?'}"
+        return f"Context: {head} · " + (" · ".join(parts) if parts else "no unbroken zone near price")

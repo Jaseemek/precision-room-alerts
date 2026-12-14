@@ -54,7 +54,7 @@ def fetch_5m(start, interval="5min", step_ms=300000):
     out = []
     for v in js["values"]:
         t = int(datetime.strptime(v["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
-        if t + step_ms <= now_ms:   # closed candles only
+        if t + step_ms <= now_ms and market_open(t):   # closed candles only, no weekend filler candles
             out.append(Candle(t, float(v["open"]), float(v["high"]), float(v["low"]), float(v["close"])))
     return out
 
@@ -65,6 +65,15 @@ try:
     NY = ZoneInfo("America/New_York")
 except Exception:
     pass
+
+
+def market_open(t):
+    """Gold trades from Sunday 17:00 to Friday 17:00 New York. The data feed also publishes flat candles over the
+    weekend; they are not real trading and they change the structure (they made a false 4H DB / DF in Dec 2026)."""
+    dt = datetime.fromtimestamp(t / 1000, timezone.utc)
+    ny = dt.astimezone(NY) if NY else dt - timedelta(hours=5)
+    wd, h = ny.weekday(), ny.hour
+    return not (wd == 5 or (wd == 4 and h >= 17) or (wd == 6 and h < 17))
 
 
 def aggregate_4h(c1):
@@ -91,7 +100,7 @@ def candles_4h(state):
     """4H history from 1H candles, fetched only when a new 4H candle has closed (about 6 requests a day), cached."""
     now = int(time.time() * 1000)
     cache = state.get("c1h") or []
-    c4 = aggregate_4h([Candle(*x) for x in cache])
+    c4 = aggregate_4h([Candle(*x) for x in cache if market_open(x[0])])
     # refetch when nothing is cached, or a 4H candle has closed since the last cached one (+1 min for the data)
     if not c4 or now >= c4[-1].t + 2 * 4 * 3600000 + 60000:
         c1 = fetch_5m(week_start(26), "1h", 3600000)
@@ -151,7 +160,7 @@ def why_lines(tf, kind, d, counter, w):
         out.append(f"✓ Order flow: {'low' if up else 'high'} A {fmt(w['a'])} made {'high' if up else 'low'} B {fmt(w['b'])}; "
                    f"pullback to C {fmt(w['c'])} held {'above' if up else 'below'} A; then a body closed {'above' if up else 'below'} B")
     if w.get("ctx"):
-        out.append(f"✓ {w['ctx']} (rule 9)" if isinstance(w["ctx"], str) else f"✓ The bias agrees (rule 9)")
+        out.append(f"• {w['ctx']}" if isinstance(w["ctx"], str) else "✓ No unbroken opposite zone in the way (rule 8.5)")
     if tf in HTF_FOR:
         if w.get("htfOk", True):
             out.append(f"✓ {HTF_FOR[tf]} broke in the same direction")
@@ -192,11 +201,14 @@ def message(tf, ev):
 def build_view(engines, price, close_t, ctx=None):
     tfs = {tf: engines[tf].status() for tf in TF_ORDER if tf in engines}
     for tf, st in tfs.items():
+        if ctx and st["ctPhase"] == 3 and st["ctDir"]:
+            cb = ctx.counter_block(tf, st["ctDir"], close_t, price)
+            st["ctBlock"] = cb[1] if cb else None
         for z in st["setups"]:
             if z["stage"] == "valid" and ctx:
-                blk = ctx.block(tf, z["d"], close_t)
+                blk = ctx.block(tf, z["d"], close_t, z.get("counter"), price)
                 z["blocked"] = blk[1] if blk else None
-    return {"price": price, "t": close_t, "tfs": tfs, "bias": ctx.bias(close_t) if ctx else None}
+    return {"price": price, "t": close_t, "tfs": tfs, "bias": ctx.bias(close_t, price) if ctx else None}
 
 
 def parse(text):
@@ -255,6 +267,8 @@ def _counter_text(tf, st):
     bull = st["trend"] == "bullish"
     if st["ctPhase"] == 3 and st["ctDir"]:
         s = "BUY" if st["ctDir"] == 1 else "SELL"
+        if st.get("ctBlock"):
+            return f"{tf}: counter-trade {s} is confirmed by the steps, but it doesn't count: {st['ctBlock']} (rule 8.5)."
         return f"{tf}: counter-trade {s} is confirmed, so counter {s.lower()}s are allowed (1:2) until the next DB / DF."
     if st["ctPhase"] in (1, 2) and st["ctX"] is not None:
         return (f"{tf}: IDM taken. If a candle body closes {'below' if bull else 'above'} X {fmt(st['ctX'])}, "
@@ -484,6 +498,7 @@ def main():
         runs.append((tf, eng, events, candles[-1].t + minutes * 60000))
     # rulebook 9: the bias, read top-down from every timeframe, before any alert goes out
     ctx = Context(engines, c5) if c5 else None
+    px = {k.t + 300000: k.c for k in c5}   # 5m close at each close time: where price was when an event fired
     for tf, eng, events, last_close in runs:
         seen = state.get(tf)
         if seen is None:
@@ -496,18 +511,18 @@ def main():
             if ev.close_t > seen:
                 if ev.kind == "counter-trade":
                     k = f"{tf}|{ev.d}|{ev.entry:.2f}"
-                    against = ctx is not None and ctx.trend(ev.close_t) not in (0, ev.d)   # rulebook 9.1: no pings against the bias
+                    against = ctx is not None and ctx.counter_block(tf, ev.d, ev.close_t, px.get(ev.close_t))   # rule 8.5
                     if k not in ct_sent and not against:
                         ct_sent.append(k)
                         send(message(tf, ev))
                         sent += 1
                 else:
-                    blk = ctx.block(tf, ev.d, ev.close_t) if ctx else None   # rulebook 9: respect the bias
+                    blk = ctx.block(tf, ev.d, ev.close_t, ev.counter, px.get(ev.close_t)) if ctx else None   # rulebook 8.5 / 9
                     if blk:
                         cards.block(tf, ev, blk[1])
                     else:
                         if ctx and tf in ("5m", "15m", "1H"):
-                            ev.why = dict(ev.why or {}, ctx=ctx.bias(ev.close_t))
+                            ev.why = dict(ev.why or {}, ctx=ctx.bias(ev.close_t, px.get(ev.close_t)))
                         cards.on_event(tf, ev)
         state[tf] = max(last_close, seen)
         print(f"{tf}: last closed {datetime.fromtimestamp(last_close/1000, IST):%d %b %H:%M IST}, "
@@ -517,7 +532,7 @@ def main():
         now = c5[-1].t + 300000
         for c in list(cards.cards.values()):
             if c["stage"] == "ready":
-                blk = ctx.block(c["tf"], c["d"], now)
+                blk = ctx.block(c["tf"], c["d"], now, c.get("counter"), c5[-1].c)
                 if blk:
                     cards.cancel(c, blk[1], now)
     if c5:
