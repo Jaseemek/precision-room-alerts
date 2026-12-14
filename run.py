@@ -536,6 +536,19 @@ def main():
                         ct_sent.append(k)
                         send(message(tf, ev))
                         sent += 1
+                    elif k not in ct_sent and against:
+                        # say why it doesn't count, with the zone that cancels it (trader, Dec 14)
+                        ct_sent.append(k)
+                        w = ctx.wall(tf, ev.d, ev.close_t, px.get(ev.close_t))
+                        up = ev.d == 1
+                        side = "BUY" if up else "SELL"
+                        zn = f"{w['tf']} {'sell' if w['d'] == -1 else 'buy'} {'OB' if w['kind'] == 'order block' else 'order flow'}"
+                        send(f"🚫 {tf} counter-trade {side}: the steps are done, but it doesn't count · {hhmm(ev.close_t)}\n"
+                             f"A body closed {'above' if up else 'below'} X {fmt(ev.entry)}, but the {zn} "
+                             f"{fmt(w['entry'])}–{fmt(w['sl'])} {'above' if up else 'below'} is still unbroken (rule 8.5).\n"
+                             f"This move is only a retrace into that zone: it is still the {'sell' if up else 'buy'} side. "
+                             f"No counter {side.lower()}s until a body closes {'above' if up else 'below'} {fmt(w['sl'])}.")
+                        sent += 1
                 else:
                     blk = ctx.block(tf, ev.d, ev.close_t, ev.counter, px.get(ev.close_t)) if ctx else None   # rulebook 8.5 / 9
                     if blk:

@@ -675,6 +675,10 @@ class Engine:
             self._step_of(self.ofBuy, 1, i, k.t, c0.h, c0.l, c0.c, self.legBuy, buyOk)
             self._step_of(self.ofSell, -1, i, k.t, -c0.l, -c0.h, -c0.c, self.legSell, sellOk)
             if self.s.sweep_piv:
+                # a sweep that flips structure (DF) is the real turn, not a liquidity grab: nothing is voided
+                # (Dec 10 15m: the sell order flow 3,730.51 broke the low with the DF and was the zone in charge)
+                if st.dfNow:
+                    self.voidSell = self.voidBuy = 0
                 if self.voidSell > 0:
                     self.voidSell = 0 if self._void(-1) else self.voidSell - 1
                 if self.voidBuy > 0:
