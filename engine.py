@@ -508,8 +508,12 @@ class Engine:
             s.corrLow, s.corrBar = g.rC, i
             s.mLow = g.rBLow
             s.pullOk = g.rC < g.rBLow
-            # the correction candle itself may already close past B (broken now) or only wick past it (a sweep)
-            self._of_forming(s, d, i, h, l, c, trendOk)
+            # rule 3b.8 (Dec 14): if the candle that makes C also closes past B, one candle made both the pullback and
+            # the break: there is no order flow. A wick past B on that candle is only a sweep (rule 3b.4).
+            if c > s.brk:
+                s.state = 0
+            else:
+                self._of_forming(s, d, i, h, l, c, trendOk)
 
     def run(self, candles):
         """Replays all candles. Returns the list of events."""
