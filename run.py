@@ -184,6 +184,16 @@ def message(tf, ev):
                 f"After the IDM, price corrected and a body closed {'above' if up else 'below'} X {fmt(ev.entry)}: "
                 f"price is reluctant to go {'down' if up else 'up'}.\n"
                 f"Counter {side.lower()}s (1:2) are allowed until the next DB / DF. I'll send the setups.")
+    if ev.what == "watch":
+        w = ev.why or {}
+        lines = [f"👀 {side} · {tf} OB forming · {hhmm(ev.close_t)}" + (" (counter-trend)" if ev.counter else ""),
+                 f"OB {fmt(w['zone_lo'])}–{fmt(w['zone_hi'])} · BOS {'above' if up else 'below'} {fmt(w['bos'])} · IDM {fmt(w['idm'])}",
+                 f"Not a trade yet. If price takes the IDM ({'below' if up else 'above'} {fmt(w['idm'])}) and comes back into the OB:",
+                 plan_line(ev.d, ev.entry, ev.sl, ev.tp, ev.counter, ev.kind),
+                 "I'll message again when the IDM is taken."]
+        if w.get("ctx"):
+            lines.append(f"• {w['ctx']}")
+        return "\n".join(lines)
     dot = "🟢" if up else "🔴"
     kind = "OB" if ev.kind == "order block" else "order flow"
     head = {"entry": f"{dot} {side} · {tf} {kind} · ENTRY NOW",
@@ -509,7 +519,17 @@ def main():
             if ev.what.startswith("early") and not ev.counter:
                 continue
             if ev.close_t > seen:
-                if ev.kind == "counter-trade":
+                if ev.what == "watch":
+                    # an OB with its BOS, announced before price mitigates it (trader, Dec 14)
+                    k = f"w|{tf}|{ev.d}|{ev.entry:.2f}"
+                    blk = ctx.block(tf, ev.d, ev.close_t, ev.counter, px.get(ev.close_t)) if ctx else None
+                    if k not in ct_sent and not blk and (ev.why.get("htfOk", True) or ev.counter):
+                        ct_sent.append(k)
+                        if ctx and tf in ("5m", "15m", "1H"):
+                            ev.why = dict(ev.why, ctx=ctx.bias(ev.close_t, px.get(ev.close_t)))
+                        send(message(tf, ev))
+                        sent += 1
+                elif ev.kind == "counter-trade":
                     k = f"{tf}|{ev.d}|{ev.entry:.2f}"
                     against = ctx is not None and ctx.counter_block(tf, ev.d, ev.close_t, px.get(ev.close_t))   # rule 8.5
                     if k not in ct_sent and not against:
@@ -538,7 +558,7 @@ def main():
     if c5:
         cards.track(c5)
         cards.prune(c5[-1].t + 300000)
-        state["cards"], state["ct_sent"] = cards.cards, ct_sent[-50:]
+        state["cards"], state["ct_sent"] = cards.cards, ct_sent[-80:]
         state["rev"] = state.get("rev", 0) + 1
         sent += cards.sent
         state.pop("snapshot", None)

@@ -343,7 +343,8 @@ class Setup:
     counter: bool = False
     validNow: bool = False
     entryNow: bool = False
-    earlyEntryNow: bool = False   # price reached the entry before the higher-timeframe break
+    earlyEntryNow: bool = False
+    watchNow: bool = False        # OB: BOS made, IDM not taken yet: announce it before price mitigates it (Dec 14)   # price reached the entry before the higher-timeframe break
     info: dict = None             # reasons recorded when the setup became valid
     pTop: float = None            # OB candle waiting for a body close past it (rule 3.0c)
     pBot: float = None
@@ -401,7 +402,7 @@ class Engine:
         s.state = 0
 
     def _step_ob(self, s, d, i, t, h, l, c, h1, l1, c1, l2, trendOk):
-        s.validNow = s.entryNow = s.earlyEntryNow = False
+        s.validNow = s.entryNow = s.earlyEntryNow = s.watchNow = False
         rr = self.s.rr
         if s.state >= 1 and c < s.bot:
             s.state = 0
@@ -419,6 +420,18 @@ class Engine:
                 s.recLow, s.recBar = s.corrLow, s.corrBar
                 s.moveHi, s.moveBar = h, i
                 s.state = 3
+                if trendOk:
+                    # the plan if the IDM is taken (same as at state 4), sent ahead of time
+                    inside = s.bot < s.recLow < s.top
+                    s.entry = s.recLow if inside else s.top
+                    s.sl = s.bot
+                    s.counter = self.st.trend != d
+                    s.tp = s.entry + (self.s.ct_rr if s.counter else rr) * (s.entry - s.sl)
+                    s.info = {"zone_hi": d * s.top if d == 1 else d * s.bot, "zone_lo": d * s.bot if d == 1 else d * s.top,
+                              "ob_t": s.startTime, "bos": d * s.bosLvl, "idm": d * s.recLow, "idm_inside": inside,
+                              "ct_x": self.st.ctX, "ext": self.st.extP}
+                    self._check_htf(s, d)
+                    s.watchNow = True
             else:
                 if h > s.moveHi:
                     s.moveHi, s.moveBar = h, i   # rule 3.5: a wick above is a sweep, the BOS needs a body past it
@@ -667,6 +680,8 @@ class Engine:
                 if self.voidBuy > 0:
                     self.voidBuy = 0 if self._void(1) else self.voidBuy - 1
             for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
+                if s.kind == "order block" and s.watchNow and s.state == 3:
+                    events.append(Event(k.t, close_t, s.kind, "watch", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 if s.entryNow:
                     self.taps.append((close_t, d, s.kind, d * s.entry, d * s.sl, self._target(d, d * s.entry)))
                     events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
