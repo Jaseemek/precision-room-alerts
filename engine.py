@@ -78,6 +78,14 @@ class Structure:
         self.ctDir = 0
         self.ctX = None
         self.ctNow = False
+        self.ctLocal = False                    # rule 8.6: the latest confirmation came from a higher low / lower high
+        self._bars = []                         # rule 8.6: last 3 candles (h, l)
+        self._pl = None                         # rule 8.6: last swing low (bearish) / high (bullish), buy space
+        self._ph = None                         # rule 8.6: the swing high between it and now (the X)
+        self._arm = None
+        self._ctLow = None                      # rule 8.6: the higher low the local confirmation was built on
+        self._armLow = None
+        self._lastPivL = None
         # rule 1.10: a wick past the confirmed high / low makes a new one with its own IDM
         self.extSwBar = None
         self.swSet = False
@@ -122,6 +130,8 @@ class Structure:
             elif self.trend == -1 and h > self.protP and c <= self.protP:
                 self.protP, self.protBar = h, i
         self._counter(i, h, l, c)
+        if CT_LOCAL:
+            self._ct_local(i, h, l, c)
         self.refH, self.refL = h, l
 
     def _counter(self, i, h, l, c):
@@ -152,6 +162,45 @@ class Structure:
                 self.ctNow = True
             elif (h > self.ctX) if bear else (l < self.ctX):
                 self.ctX = h if bear else l   # rule 8.4b: a wick past X: a body must now close past that wick
+
+    def _ct_local(self, i, h, l, c):
+        """Rule 8.6 (Dec 15): in a bearish trend, a low (L1), a bounce high (X), then a higher low that does not take
+        L1, and a body close above X: counter-trend buys confirmed (Dec 15 15m: L1 3,654.97 05:00, X 3,684.06 06:15,
+        higher low 3,668.65 06:45, close above X 07:45). Bullish is the mirror."""
+        d = -self.trend                       # the counter direction; buy space below
+        H, L, C = (h, l, c) if d == 1 else (-l, -h, -c)
+        if self.dbNow or self.dfNow:
+            self._pl = self._ph = self._arm = None
+            self.ctLocal = False
+        b = self._bars
+        b.append((H, L))
+        if len(b) > 3:
+            b.pop(0)
+        if len(b) == 3:
+            (h2, l2), (h1, l1), _ = b
+            if l1 < l2 and l1 <= L:           # a swing low at the previous candle
+                self._lastPivL = l1
+                if self._pl is not None and l1 > self._pl and self._ph is not None:
+                    self._arm = self._ph      # a higher low: X = the bounce high between
+                    self._armLow = l1
+                else:
+                    self._pl, self._ph, self._arm = l1, None, None
+            if h1 > h2 and h1 >= H and self._pl is not None:
+                if self._ph is None or h1 > self._ph:
+                    self._ph = h1
+        if self.ctLocal and self._lastPivL is not None and C < self._lastPivL:
+            self.ctLocal, self._ctLow = False, None          # a body close below a swing low after it: the counter move broke
+        if self._ctLow is not None and L < self._ctLow:
+            self.ctLocal, self._ctLow = False, None          # the low under the local confirmation was taken: it is over
+        if self._pl is not None and L < self._pl:
+            self._pl, self._ph, self._arm = L, None, None   # the low was taken: start again
+        if self._arm is not None and C > self._arm:
+            if not (self.ctPhase == 3 and self.ctDir == d and self.ctLocal):
+                self.ctPhase, self.ctDir, self.ctNow, self.ctLocal = 3, d, True, True
+                self._ctLow = self._armLow
+                self._lastPivL = None
+                self.ctX = self._arm if d == 1 else -self._arm
+            self._pl, self._ph, self._arm = None, None, None
 
     def _corr_ok(self, bar, i):
         return bar is not None and bar >= self.extBar and bar < i
@@ -321,6 +370,7 @@ class Leg:
 
 
 # ───────────── Order blocks and order flows (rulebook 3, 3.4, 3b) ─────────────
+CT_LOCAL = True    # rule 8.6: a higher low (bearish trend) / lower high (bullish) and a body close past the bounce between confirms a counter-trade
 OB_WAIT = 3   # rule 3.0c: candles after the OB candle allowed for the body close past it
 
 
