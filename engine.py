@@ -396,7 +396,7 @@ GUARD_OB_RAISE = False   # 8.7 (Dec 16, trader): the guard level is NOT raised t
 WALL_C_OB = False   # rule 3.15: an order flow whose C candle is an OB candle stands as that OB in rule 8.5
 WALL_READY = True   # rule 8.5: an OB stands as a wall from when its IDM is taken (Dec 11: the 21:30 OB, ready 16:30)
 WALL_SPENT = False   # rule 8.5: an order flow that reached its target no longer stands as a wall
-OF_ENTRY_BREAK = True   # rule 3b.9: order flow entry at the close of the candle that body-closes past B
+OF_ENTRY_BREAK = 2   # rule 3b.9: order flow entry at the close of the candle that body-closes past B: 1 = at once, 2 = a limit order there once it closes (Dec 16, trader); 0 = at B
 CT_GUARD = 2   # rule 8.7: after a counter confirmation, nothing the other way until the decisional OB / low breaks
 OF_C_OB = 0   # rule 3.15: an order flow whose C candle is an OB candle (body close past it within this many candles) is that OB
 CT_DEFER8 = True   # rule 8.6: while rule 8 (IDM taken, X, correction) is under way, it decides (Dec 11: 17:00, not 14:45)
@@ -757,9 +757,9 @@ class Engine:
                 s.counter = self.st.trend != d
                 s.tp = s.entry + (self.s.ct_rr if s.counter else rr) * (s.entry - s.sl)
                 s.info = {"a": d * s.bot, "b": d * s.top, "c": d * s.corrLow, "of_t": s.startTime,
-                          "ct_x": self.st.ctX, "ext": self.st.extP, "at_break": bool(OF_ENTRY_BREAK)}
+                          "ct_x": self.st.ctX, "ext": self.st.extP, "at_break": OF_ENTRY_BREAK == 1}
                 self._check_htf(s, d)
-                if OF_ENTRY_BREAK:
+                if OF_ENTRY_BREAK == 1:
                     self._try_enter(s)
             else:
                 s.state = 0
