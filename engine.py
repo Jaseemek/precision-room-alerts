@@ -35,6 +35,7 @@ class Settings:
     ob_sweep_valid: bool = False  # Dec 15: the OB candle must take the last valid (non-inside) candle's high / low
     ob_cluster: bool = True       # Dec 15: OBs that make their BOS on the same candle: only the deepest BOS, newest OB, counts
     ob_wick_kill: bool = True     # Dec 15: an OB fails on a wick past its candle, not only a body close (12-week replay +45R -> +52R)
+    ob_corr_sep: int = 2          # rule 3.14: a correction made by the candle that made the move's extreme is no pullback: no BOS / IDM yet (1: stricter trial)
     ob_shadow_take: int = 5        # rule 3.13: on 15m / 5m, once the waiting OB is stale (price ran 3R past it without its IDM), the oldest newer strong OB nearer to price that makes its BOS takes over, then stays (1-4: trials)
     sweep_prev: bool = True       # rule 3.9: the previous candle's high counts as the swept swing
     of_ob_idm: int = 4            # rule 3.9: an order flow whose A is an OB candle that swept a swing, and whose C is that OB's IDM, is liquidity (1, 2, 3 and 5 are looser trials)
@@ -431,17 +432,27 @@ class Engine:
         elif s.state >= 1 and i - s.startBar > self.s.max_bars:
             s.state = 0
         elif s.state == 1:
-            if h > s.moveHi:
+            newExt = h > s.moveHi
+            if newExt:
                 s.moveHi, s.moveBar = h, i
+            # rule 3.14 (Dec 15): the candle that makes a new extreme of the move is not its correction
+            # (Dec 14 15m 20:15: one candle made the low 3,682.26 and the 'IDM' 3,700.38: no pullback, no IDM)
+            if newExt and self.s.ob_corr_sep == 1:
+                pass
             # rule 1.1: inside candles are void, so the correction is a low below the last valid candle's low
             # (Dec 14 15m: 23:15 and 23:30 sat inside 23:00, so there was no correction, no BOS, no IDM)
-            if l < self._obRef.get(d, l1):
+            elif l < self._obRef.get(d, l1):
                 s.state = 2
                 s.corrLow, s.corrBar = l, i
         elif s.state == 2:
             if c > s.moveHi and self.s.ob_strong and not s.strong:
                 # Dec 15: the OB's move never broke the previous high / low: a weak high / low, only liquidity
                 s.state = 0
+            elif c > s.moveHi and self.s.ob_corr_sep == 2 and s.corrBar == s.moveBar:
+                # rule 3.14 (Dec 15): the 'correction' came from the candle that made the move's extreme: no real
+                # pullback, so no IDM yet. The move goes on; the OB waits for a real pullback.
+                s.state = 1
+                s.moveHi, s.moveBar = h, i
             elif c > s.moveHi:
                 s.bosLvl, s.bosBar = s.moveHi, s.moveBar
                 s.recLow, s.recBar = s.corrLow, s.corrBar
