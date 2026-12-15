@@ -35,7 +35,7 @@ class Settings:
     ob_sweep_valid: bool = False  # Dec 15: the OB candle must take the last valid (non-inside) candle's high / low
     ob_cluster: bool = True       # Dec 15: OBs that make their BOS on the same candle: only the deepest BOS, newest OB, counts
     ob_wick_kill: bool = True     # Dec 15: an OB fails on a wick past its candle, not only a body close (12-week replay +45R -> +52R)
-    ob_shadow_take: int = 0        # Dec 15 trial: a newer strong OB nearer to price takes over a waiting one
+    ob_shadow_take: int = 5        # rule 3.13: on 15m / 5m, once the waiting OB is stale (price ran 3R past it without its IDM), the oldest newer strong OB nearer to price that makes its BOS takes over, then stays (1-4: trials)
     sweep_prev: bool = True       # rule 3.9: the previous candle's high counts as the swept swing
     of_ob_idm: int = 4            # rule 3.9: an order flow whose A is an OB candle that swept a swing, and whose C is that OB's IDM, is liquidity (1, 2, 3 and 5 are looser trials)
     ob_inside_void: bool = True   # rule 1.1 in the OB: the correction must go past the last valid (non-inside) candle         # rule 3d.2: swing length for the liquidity lows / highs (0 = rule off)
