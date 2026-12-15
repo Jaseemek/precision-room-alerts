@@ -30,6 +30,9 @@ class Settings:
     ob_takeover: bool = False  # rule 3.6: a newer OB with its own BOS replaces one still waiting for its IDM
     stale_r: float = 3.0       # rule 3.6: the old OB is stale once price ran this many R past it
     sweep_piv: int = 3
+    ob_multi: bool = False        # Dec 15: follow every OB, each alive until price trades past it (not one per side)
+    ob_cluster: bool = True       # Dec 15: OBs that make their BOS on the same candle: only the deepest BOS, newest OB, counts
+    ob_wick_kill: bool = True     # Dec 15: an OB fails on a wick past its candle, not only a body close (12-week replay +45R -> +52R)
     of_ob_idm: int = 0            # rule 3.9 (trial, off): an order flow whose C is an OB's IDM is liquidity. 1 = any such OB, 2 = only when C is inside the OB candle
     ob_inside_void: bool = True   # rule 1.1 in the OB: the correction must go past the last valid (non-inside) candle         # rule 3d.2: swing length for the liquidity lows / highs (0 = rule off)
 
@@ -361,6 +364,8 @@ class Engine:
         self.shadow = {1: [], -1: []}           # rule 3.9: every OB followed to its BOS, only to know its IDM
         self.shadowScout = {1: Setup("order block"), -1: Setup("order block")}
         self.obIdm = {1: [], -1: []}            # IDMs (buy space) of OBs that made their BOS
+        self.obs = {1: [], -1: []}              # ob_multi: every live OB per side
+        self.obScout = {1: Setup("order block"), -1: Setup("order block")}
         """htf_breaks: list of (htf_close_time, bullBreakT, bearBreakT) from the higher timeframe, oldest first.
         Pass None when this timeframe has no higher-timeframe check (15m and above)."""
         self.s = settings or Settings()
@@ -410,7 +415,7 @@ class Engine:
     def _step_ob(self, s, d, i, t, h, l, c, h1, l1, c1, l2, trendOk):
         s.validNow = s.entryNow = s.earlyEntryNow = s.watchNow = False
         rr = self.s.rr
-        if s.state >= 1 and c < s.bot:
+        if s.state >= 1 and (l if (self.s.ob_wick_kill and s.state <= 3) else c) < s.bot:
             s.state = 0
         elif s.state >= 1 and i - s.startBar > self.s.max_bars:
             s.state = 0
@@ -545,11 +550,16 @@ class Engine:
             self.voidBuy, self.sweptHBar = 3, min(bh)
             self.nowH = min(bh)
 
+    def _allOB(self, d):
+        if self.s.ob_multi:
+            return self.obs[d]
+        return [self.obBuy if d == 1 else self.obSell]
+
     def _void(self, d):
         """Void the nearest setup of direction d that is valid now (state 4), or the next one to become valid."""
         # only liquidity from before the setup started counts (an order flow's own B is not outside liquidity)
         sb = self.sweptHBar if d == 1 else self.sweptLBar
-        sts = [s for s in ((self.obBuy, self.ofBuy) if d == 1 else (self.obSell, self.ofSell)) if s.state == 4 and sb < s.startBar]
+        sts = [s for s in self._allOB(d) + [self.ofBuy if d == 1 else self.ofSell] if s.state == 4 and sb < s.startBar]
         if not sts:
             return False
         s = max(sts, key=lambda x: x.entry)   # buy space: the highest entry is the nearest to price
@@ -660,10 +670,10 @@ class Engine:
             sellOk = (not self.s.with_trend_only) or st.trend == -1 or (ct and st.ctDir == -1)
             if ct and st.ctNow:
                 events.append(Event(k.t, close_t, "counter-trade", "confirmed", st.ctDir, st.ctX, None, None, True))
-            if st.dbNow and st.trend == 1 and 1 <= self.obBuy.state <= 3 and self.obBuy.startBar < st.dbFromBar:
-                self.obBuy.state = 0
-            if st.dbNow and st.trend == -1 and 1 <= self.obSell.state <= 3 and self.obSell.startBar < st.dbFromBar:
-                self.obSell.state = 0
+            if st.dbNow:
+                for x in self._allOB(st.trend):
+                    if 1 <= x.state <= 3 and x.startBar < st.dbFromBar:
+                        x.state = 0
             c0, c1, c2 = candles[i], candles[i - 1], candles[i - 2]
             hiN = max(H[max(0, i - P + 1):i + 1])
             loN = min(L[max(0, i - P + 1):i + 1])
@@ -680,12 +690,50 @@ class Engine:
                     self.obMH, self.obML = k.h, k.l
             argsB = (i, k.t, c0.h, c0.l, c0.c, c1.h, c1.l, c1.c, c2.l, buyOk)
             argsS = (i, k.t, -c0.l, -c0.h, -c0.c, -c1.l, -c1.h, -c1.c, -c2.h, sellOk)
-            for m, cand, d, a in ((self.obBuy, "obBuy2", 1, argsB), (self.obSell, "obSell2", -1, argsS)):
+            if self.s.ob_multi:
+                for d, a in ((1, argsB), (-1, argsS)):
+                    cl = a[4]
+                    lst = [x for x in self.obs[d] if x.state != 0]
+                    fresh = []
+                    for x in lst:
+                        was = x.state
+                        self._step_ob(x, d, *a)
+                        if was == 2 and x.state >= 3:
+                            fresh.append(x)
+                        # rule 3.1: an OB that started inside another OB's move is internal (fake) until its own move
+                        # body-closes past that move's extreme
+                        if x.prevHigh is not None and cl > x.prevHigh:
+                            x.pullOk = True
+                        if x.state >= 3 and not x.pullOk:
+                            x.state = 0
+                            x.watchNow = x.validNow = x.entryNow = x.earlyEntryNow = False
+                        if x.state == 3 and all(v[0] != x.recLow for v in self.obIdm[d]):
+                            self.obIdm[d] = (self.obIdm[d] + [(x.recLow, x.bot, x.top)])[-20:]
+                    # Dec 14 13:30: OBs 06:30, 08:00, 11:30, 12:30 all broke on one candle. The OB is the one whose move
+                    # made the low that broke (deepest BOS), the newest of those; the others are its IDM / liquidity
+                    fresh = [x for x in fresh if x.state >= 3]
+                    if self.s.ob_cluster and len(fresh) > 1:
+                        deep = max(x.bosLvl for x in fresh)
+                        keep = max((x for x in fresh if x.bosLvl == deep), key=lambda x: x.startBar)
+                        for x in fresh:
+                            if x is not keep:
+                                x.state = 0
+                                x.watchNow = x.validNow = x.entryNow = x.earlyEntryNow = False
+                    sc = self.obScout[d]
+                    self._step_ob(sc, d, *a)
+                    if sc.state >= 1:
+                        live = [x.moveHi for x in lst if 1 <= x.state <= 3]
+                        sc.prevHigh = max(live) if live else None
+                        sc.pullOk = not live
+                        lst.append(sc)
+                        self.obScout[d] = Setup("order block")
+                    self.obs[d] = lst[-8:]
+            for m, cand, d, a in (() if self.s.ob_multi else ((self.obBuy, "obBuy2", 1, argsB), (self.obSell, "obSell2", -1, argsS))):
                 waiting = 1 <= m.state <= 3
                 self._step_ob(m, d, *a)
                 if self.s.ob_takeover:
                     self._step_candidate(m, cand, d, waiting, a)
-            if self.s.of_ob_idm:
+            if self.s.of_ob_idm and not self.s.ob_multi:
                 for d, a in ((1, argsB), (-1, argsS)):
                     lst = self.shadow[d]
                     for x in lst:
@@ -720,7 +768,7 @@ class Engine:
                     self.voidSell = 0 if self._void(-1) else self.voidSell - 1
                 if self.voidBuy > 0:
                     self.voidBuy = 0 if self._void(1) else self.voidBuy - 1
-            for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
+            for s, d in [(x, 1) for x in self._allOB(1)] + [(x, -1) for x in self._allOB(-1)] + [(self.ofBuy, 1), (self.ofSell, -1)]:
                 if s.kind == "order block" and s.watchNow and s.state == 3:
                     events.append(Event(k.t, close_t, s.kind, "watch", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 if s.entryNow:
@@ -744,7 +792,7 @@ class Engine:
     def status(self):
         st = self.st
         setups = []
-        for s, d in ((self.obBuy, 1), (self.obSell, -1), (self.ofBuy, 1), (self.ofSell, -1)):
+        for s, d in [(x, 1) for x in self._allOB(1)] + [(x, -1) for x in self._allOB(-1)] + [(self.ofBuy, 1), (self.ofSell, -1)]:
             if s.state == 4:
                 setups.append({"kind": s.kind, "d": d, "stage": "valid", "entry": d * s.entry, "sl": d * s.sl,
                                "tp": d * s.tp, "htfOk": s.htfOk, "counter": s.counter, "why": s.info})
