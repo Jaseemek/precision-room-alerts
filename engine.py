@@ -1030,7 +1030,7 @@ class Engine:
                 if s.kind == "order block" and s.watchNow and s.state == 3:
                     events.append(Event(k.t, close_t, s.kind, "watch", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 if s.entryNow:
-                    self.taps.append((close_t, d, s.kind, d * s.entry, d * s.sl, self._target(d, d * s.entry)))
+                    self.taps.append((close_t, d, s.kind, d * (s.top if s.kind == "order flow" else s.entry), d * s.sl, self._target(d, d * s.entry)))   # an order flow's zone starts at B
                     events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 elif s.earlyEntryNow:
                     events.append(Event(k.t, close_t, s.kind, "early entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
