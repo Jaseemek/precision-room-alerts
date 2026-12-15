@@ -907,7 +907,7 @@ class Engine:
                 G[g][0] = lv
                 if self.guardSpans and self.guardSpans[-1][2] == g:
                     self.guardSpans[-1][5] = lv
-                if self._CB[g][i] < lv:
+                if self._LB[g][i] < lv:   # Dec 16 (trader): a body or a wick past that low ends it
                     self._guardEnd(g, close_t)
             # rule 8.6: a higher-low counter confirmation keeps counter setups allowed until it ends (Dec 15)
             buyOk = (not self.s.with_trend_only) or st.trend == 1 or (ct and (st.ctDir == 1 or (st.ctLocal and st._ctLocalDir == 1)))
