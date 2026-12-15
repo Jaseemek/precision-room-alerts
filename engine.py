@@ -780,7 +780,8 @@ class Engine:
                 # OB's BOS): price is meant to take it on its way into the OB, so it is liquidity, not an entry
                 for s, d in ((self.ofBuy, 1), (self.ofSell, -1)):
                     live = s.state == 4 or s.validNow or s.entryNow or s.earlyEntryNow
-                    if live and s.sl is not None and any(abs(s.sl - v) < 1e-6 and (self.s.of_ob_idm == 1 or bo <= v <= tp) for v, bo, tp in self.obIdm[d]):
+                    if live and s.sl is not None and any(abs(s.sl - v) < 1e-6 and (self.s.of_ob_idm == 1 or (self.s.of_ob_idm == 2 and bo <= v <= tp)
+                                                                     or (self.s.of_ob_idm == 3 and abs(s.bot - bo) < 1e-6)) for v, bo, tp in self.obIdm[d]):
                         s.state = 0
                         s.validNow = s.entryNow = s.earlyEntryNow = False
             if self.s.sweep_piv:
