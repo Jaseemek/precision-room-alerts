@@ -162,7 +162,7 @@ class Cards:
                  "stage": "entry" if is_entry else "ready", "log": [], "user": None, "chk": ev.close_t}
             if is_entry:
                 c["entry_t"] = ev.close_t
-                c["log"].append([ev.close_t, f"📍 Price is at the entry now"])
+                c["log"].append([ev.close_t, "📍 Enter now: this candle body-closed past B" if (ev.why or {}).get("at_break") else "📍 Price is at the entry now"])
             else:
                 c["log"].append([ev.close_t, f"🟢 Ready: waiting for price to come back to {fmt(ev.entry)}"])
             c["why_text"] = why_text(c, self.why_lines, self.plan_line)

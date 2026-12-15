@@ -392,7 +392,7 @@ GUARD_TF = {"5m": "15m"}   # rule 8.7: 5m follows the 15m confirmation
 GUARD_TFS = ("15m", "5m")
 GUARD_WALL = False   # rule 8.7: True = no guard when 8.5 cancels the confirmation itself
 GUARD_LOCAL = 1   # 1: only after a rule 8.6 confirmation
-OF_ENTRY_BREAK = False   # rule 3b.9: order flow entry at the close of the candle that body-closes past B
+OF_ENTRY_BREAK = True   # rule 3b.9: order flow entry at the close of the candle that body-closes past B
 CT_GUARD = 2   # rule 8.7: after a counter confirmation, nothing the other way until the decisional OB / low breaks
 OF_C_OB = 0   # rule 3.15: an order flow whose C candle is an OB candle (body close past it within this many candles) is that OB
 CT_DEFER8 = True   # rule 8.6: while rule 8 (IDM taken, X, correction) is under way, it decides (Dec 11: 17:00, not 14:45)
