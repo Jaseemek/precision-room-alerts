@@ -29,7 +29,8 @@ class Settings:
     use_htf: bool = True
     ob_takeover: bool = False  # rule 3.6: a newer OB with its own BOS replaces one still waiting for its IDM
     stale_r: float = 3.0       # rule 3.6: the old OB is stale once price ran this many R past it
-    sweep_piv: int = 3         # rule 3d.2: swing length for the liquidity lows / highs (0 = rule off)
+    sweep_piv: int = 3
+    ob_inside_void: bool = True   # rule 1.1 in the OB: the correction must go past the last valid (non-inside) candle         # rule 3d.2: swing length for the liquidity lows / highs (0 = rule off)
 
 
 @dataclass
@@ -355,6 +356,7 @@ class Setup:
 
 class Engine:
     def __init__(self, tf_ms, settings=None, htf_ms=None, htf_breaks=None):
+        self._obRef = {}
         """htf_breaks: list of (htf_close_time, bullBreakT, bearBreakT) from the higher timeframe, oldest first.
         Pass None when this timeframe has no higher-timeframe check (15m and above)."""
         self.s = settings or Settings()
@@ -411,7 +413,9 @@ class Engine:
         elif s.state == 1:
             if h > s.moveHi:
                 s.moveHi, s.moveBar = h, i
-            if l < l1:
+            # rule 1.1: inside candles are void, so the correction is a low below the last valid candle's low
+            # (Dec 14 15m: 23:15 and 23:30 sat inside 23:00, so there was no correction, no BOS, no IDM)
+            if l < self._obRef.get(d, l1):
                 s.state = 2
                 s.corrLow, s.corrBar = l, i
         elif s.state == 2:
@@ -663,6 +667,13 @@ class Engine:
             self.nowL = self.nowH = None
             if self.s.sweep_piv:
                 self._sweeps(i, k.h, k.l, sH, sL, SP)
+            self._obRef = {}
+            if self.s.ob_inside_void:
+                mH, mL = getattr(self, "obMH", None), getattr(self, "obML", None)
+                if mH is not None:
+                    self._obRef = {1: mL, -1: -mH}
+                if mH is None or not (k.h <= mH and k.l >= mL):
+                    self.obMH, self.obML = k.h, k.l
             argsB = (i, k.t, c0.h, c0.l, c0.c, c1.h, c1.l, c1.c, c2.l, buyOk)
             argsS = (i, k.t, -c0.l, -c0.h, -c0.c, -c1.l, -c1.h, -c1.c, -c2.h, sellOk)
             for m, cand, d, a in ((self.obBuy, "obBuy2", 1, argsB), (self.obSell, "obSell2", -1, argsS)):
