@@ -819,6 +819,7 @@ class Engine:
         self._CB = {1: [k.c for k in candles], -1: [-k.c for k in candles]}
         self.ctLocalSpans = []
         self.ctGuard = {}
+        self.pendOF = {}
         self.guardSpans = []     # rule 8.7: [from, to, g, ctX, close, level]   # rule 8.6b: [from, to, dir] while a local counter-trade confirmation stands
         for i, k in enumerate(candles):
             close_t = k.t + self.tf_ms
@@ -1026,11 +1027,23 @@ class Engine:
                     self.voidSell = 0 if self._void(-1) else self.voidSell - 1
                 if self.voidBuy > 0:
                     self.voidBuy = 0 if self._void(1) else self.voidBuy - 1
+            for d in (1, -1):
+                pf = self.pendOF.get(d)
+                if pf:
+                    lo = k.l if d == 1 else -k.h
+                    if lo <= pf[1]:
+                        self.pendOF[d] = None
+                    elif lo <= pf[0]:
+                        self.taps.append((close_t, d, "order flow", d * pf[0], d * pf[1], self._target(d, d * pf[0])))
+                        self.pendOF[d] = None
             for s, d in [(x, 1) for x in self._allOB(1)] + [(x, -1) for x in self._allOB(-1)] + [(self.ofBuy, 1), (self.ofSell, -1)]:
                 if s.kind == "order block" and s.watchNow and s.state == 3:
                     events.append(Event(k.t, close_t, s.kind, "watch", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 if s.entryNow:
-                    self.taps.append((close_t, d, s.kind, d * (s.top if s.kind == "order flow" else s.entry), d * s.sl, self._target(d, d * s.entry)))   # an order flow's zone starts at B
+                    if s.kind == "order flow" and OF_ENTRY_BREAK:
+                        self.pendOF[d] = (s.top, s.sl)   # rule 3b.9: a zone only once price trades back to B
+                    else:
+                        self.taps.append((close_t, d, s.kind, d * s.entry, d * s.sl, self._target(d, d * s.entry)))
                     events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 elif s.earlyEntryNow:
                     events.append(Event(k.t, close_t, s.kind, "early entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
