@@ -35,6 +35,7 @@ class Settings:
     ob_sweep_valid: bool = False  # Dec 15: the OB candle must take the last valid (non-inside) candle's high / low
     ob_cluster: bool = True       # Dec 15: OBs that make their BOS on the same candle: only the deepest BOS, newest OB, counts
     ob_wick_kill: bool = True     # Dec 15: an OB fails on a wick past its candle, not only a body close (12-week replay +45R -> +52R)
+    ob_shadow_take: int = 0        # Dec 15 trial: a newer strong OB nearer to price takes over a waiting one
     sweep_prev: bool = True       # rule 3.9: the previous candle's high counts as the swept swing
     of_ob_idm: int = 4            # rule 3.9: an order flow whose A is an OB candle that swept a swing, and whose C is that OB's IDM, is liquidity (1, 2, 3 and 5 are looser trials)
     ob_inside_void: bool = True   # rule 1.1 in the OB: the correction must go past the last valid (non-inside) candle         # rule 3d.2: swing length for the liquidity lows / highs (0 = rule off)
@@ -806,6 +807,26 @@ class Engine:
                         lst.append(sc)
                         self.shadowScout[d] = Setup("order block")
                     self.shadow[d] = [x for x in lst if 1 <= x.state <= 3][-12:]
+                    m = self.obBuy if d == 1 else self.obSell
+                    if m.state == 0:
+                        m._took = False
+                    stale = m.moveHi is not None and m.top is not None and m.moveHi - m.top >= self.s.stale_r * (m.top - m.bot)
+                    if (self.s.ob_shadow_take and 1 <= m.state <= 3 and not (self.s.ob_shadow_take >= 3 and getattr(m, "_took", False))
+                            and (self.s.ob_shadow_take < 4 or stale) and (self.s.ob_shadow_take != 5 or self.tf_ms <= 15 * 60000)):
+                        # Dec 15: a newer strong OB nearer to price that made its BOS replaces the one still waiting
+                        # (Dec 14 15m: the 08:00 sell OB took over from the 05:45 one, whose IDM was never taken)
+                        cand = [x for x in self.shadow[d] if x.state == 3 and x.startBar > m.startBar and x.bot >= m.top
+                                and (x.strong or not self.s.ob_strong) and x.recLow is not None]
+                        if self.s.ob_shadow_take >= 2:
+                            # the outermost: an OB inside another candidate's move is internal to it
+                            cand = [x for x in cand if not any(y is not x and y.startBar < x.startBar for y in cand)]
+                        for x in (cand if self.s.ob_shadow_take >= 2 else reversed(cand)):
+                            if (x.state == 3 and x.startBar > m.startBar and x.bot >= m.top
+                                    and (x.strong or not self.s.ob_strong) and x.recLow is not None):
+                                m.__dict__.update(__import__('copy').deepcopy(x.__dict__))
+                                m._took = True
+                                self.shadow[d].remove(x)
+                                break
                     for x in self.shadow[d]:
                         if x.state == 3 and all(v[0] != x.recLow for v in self.obIdm[d]):
                             if self.s.of_ob_idm != 4 or self._swept(d, x):
