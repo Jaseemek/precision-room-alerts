@@ -392,6 +392,7 @@ GUARD_TF = {"5m": "15m"}   # rule 8.7: 5m follows the 15m confirmation
 GUARD_TFS = ("15m", "5m")
 GUARD_WALL = False   # rule 8.7: True = no guard when 8.5 cancels the confirmation itself
 GUARD_LOCAL = 1   # 1: only after a rule 8.6 confirmation
+GUARD_OB_RAISE = False   # 8.7 (Dec 16, trader): the guard level is NOT raised to the last counter OB
 WALL_C_OB = False   # rule 3.15: an order flow whose C candle is an OB candle stands as that OB in rule 8.5
 WALL_READY = True   # rule 8.5: an OB stands as a wall from when its IDM is taken (Dec 11: the 21:30 OB, ready 16:30)
 WALL_SPENT = False   # rule 8.5: an order flow that reached its target no longer stands as a wall
@@ -881,8 +882,9 @@ class Engine:
             if i <= 2:
                 continue
             ct = self.s.use_counter
-            # rule 8.7 (Dec 15 evening): after a counter confirmation of direction g, no setups the other way until a
-            # body closes past the decisional level: the last OB of direction g since, else the confirmation's low
+            # rule 8.7 (Dec 15/16): after a counter confirmation of direction g, no setups the other way until a body
+            # closes past the low (buy) / high (sell) of the move that made the counter's BOS: the trend only returns to
+            # the main one when that low breaks (Dec 16: not when the nearest counter OB breaks)
             G = self.ctGuard
             if st.dbNow or st.dfNow:
                 for gg in list(G):
@@ -899,7 +901,7 @@ class Engine:
                         self.guardSpans.append([close_t, None, g, st.ctX, k.c, lv])
             for g in list(G):
                 lv, since = G[g]
-                for x in self._allOB(g) + self.shadow.get(g, []):
+                for x in (self._allOB(g) + self.shadow.get(g, [])) if GUARD_OB_RAISE else []:
                     if x.state >= 3 and x.bosBar is not None and x.bosBar >= since and x.startBar >= since - 8 and x.bot > lv:
                         lv = x.bot
                 G[g][0] = lv
