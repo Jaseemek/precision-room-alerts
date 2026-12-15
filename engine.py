@@ -31,6 +31,8 @@ class Settings:
     stale_r: float = 3.0       # rule 3.6: the old OB is stale once price ran this many R past it
     sweep_piv: int = 3
     ob_multi: bool = False        # Dec 15: follow every OB, each alive until price trades past it (not one per side)
+    ob_strong: bool = True        # Dec 15: an OB counts only if its move breaks the previous low (sell) / high (buy): a strong high (12 weeks +52R -> +59R)
+    ob_sweep_valid: bool = False  # Dec 15: the OB candle must take the last valid (non-inside) candle's high / low
     ob_cluster: bool = True       # Dec 15: OBs that make their BOS on the same candle: only the deepest BOS, newest OB, counts
     ob_wick_kill: bool = True     # Dec 15: an OB fails on a wick past its candle, not only a body close (12-week replay +45R -> +52R)
     of_ob_idm: int = 0            # rule 3.9 (trial, off): an order flow whose C is an OB's IDM is liquidity. 1 = any such OB, 2 = only when C is inside the OB candle
@@ -356,11 +358,15 @@ class Setup:
     pBar: int = None
     pTime: int = None
     pMax: float = None
+    strongLvl: float = None       # Dec 15: the previous low (sell) / high (buy) the OB's move must break
+    strong: bool = False
 
 
 class Engine:
     def __init__(self, tf_ms, settings=None, htf_ms=None, htf_breaks=None):
         self._obRef = {}
+        self._obRef1 = {}
+        self._HB = {1: [], -1: []}
         self.shadow = {1: [], -1: []}           # rule 3.9: every OB followed to its BOS, only to know its IDM
         self.shadowScout = {1: Setup("order block"), -1: Setup("order block")}
         self.obIdm = {1: [], -1: []}            # IDMs (buy space) of OBs that made their BOS
@@ -414,6 +420,8 @@ class Engine:
 
     def _step_ob(self, s, d, i, t, h, l, c, h1, l1, c1, l2, trendOk):
         s.validNow = s.entryNow = s.earlyEntryNow = s.watchNow = False
+        if s.state >= 1 and s.strongLvl is not None and c > s.strongLvl:
+            s.strong = True
         rr = self.s.rr
         if s.state >= 1 and (l if (self.s.ob_wick_kill and s.state <= 3) else c) < s.bot:
             s.state = 0
@@ -428,7 +436,10 @@ class Engine:
                 s.state = 2
                 s.corrLow, s.corrBar = l, i
         elif s.state == 2:
-            if c > s.moveHi:
+            if c > s.moveHi and self.s.ob_strong and not s.strong:
+                # Dec 15: the OB's move never broke the previous high / low: a weak high / low, only liquidity
+                s.state = 0
+            elif c > s.moveHi:
                 s.bosLvl, s.bosBar = s.moveHi, s.moveBar
                 s.recLow, s.recBar = s.corrLow, s.corrBar
                 s.moveHi, s.moveBar = h, i
@@ -479,6 +490,8 @@ class Engine:
         if s.state != 0:
             s.pBar = None
         else:
+            if self.s.ob_sweep_valid and d in self._obRef1:
+                l2 = self._obRef1[d]   # Dec 15: the candle swept must be a valid (non-inside) one (Dec 10 20:00)
             if s.pBar is None and l1 < l2 and c1 >= l2:
                 s.pTop, s.pBot, s.pBar, s.pTime, s.pMax = h1, l1, i - 1, t - self.tf_ms, h1
             if s.pBar is not None:
@@ -489,6 +502,15 @@ class Engine:
                     s.startBar, s.startTime = s.pBar, s.pTime
                     s.moveHi, s.moveBar = s.pMax, i
                     s.pBar = None
+                    # the previous high (buy space) before the OB candle: the nearest candle with a higher high than both neighbours
+                    HB = self._HB[d]
+                    s.strongLvl, s.strong = None, False
+                    for j in range(s.startBar - 1, max(0, s.startBar - 40), -1):
+                        if HB[j] > HB[j - 1] and HB[j] >= HB[j + 1]:
+                            s.strongLvl = HB[j]
+                            break
+                    if s.strongLvl is None or c > s.strongLvl:
+                        s.strong = True
                 elif l < s.pBot or i - s.pBar >= OB_WAIT:
                     s.pBar = None
 
@@ -629,6 +651,7 @@ class Engine:
         events = []
         H = [k.h for k in candles]
         L = [k.l for k in candles]
+        self._HB = {1: H, -1: [-x for x in L]}
         for i, k in enumerate(candles):
             close_t = k.t + self.tf_ms
             st = self.st
@@ -681,6 +704,7 @@ class Engine:
             self.nowL = self.nowH = None
             if self.s.sweep_piv:
                 self._sweeps(i, k.h, k.l, sH, sL, SP)
+            self._obRef1 = self._obRef
             self._obRef = {}
             if self.s.ob_inside_void:
                 mH, mL = getattr(self, "obMH", None), getattr(self, "obML", None)
