@@ -841,6 +841,7 @@ TREND_TF = "4H"                                    # 9.1: the 4H structure (show
 # Switched off after the replay on clean data (Dec 14 2026, weekend filler candles removed): the trend, origin and
 # failed-zone filters blocked more winners than losers. Rule 8.5 (counter-trades under an unbroken zone) stays.
 USE_TREND = USE_ORIGIN = USE_FAILED = False
+MODE_5M = 1   # Dec 15 (trader): 5m only for entries inside 15m / 1H zones. 0 off · 1 a same-direction 15m/1H zone in play · 2 and price inside it
 ORIGIN_CAP = 48 * 3600 * 1000                      # 9.2: a zone stops steering price after 48 hours at most
 FAIL_TFS = ("15m",)                                # 9.4: a 15m zone that fails flips the bias ...
 FAIL_HOLD = 24 * 3600 * 1000                       # ... for 24 hours
@@ -955,10 +956,25 @@ class Context:
                            f"this counter {side} is only a retrace into it")
         return None
 
+    def htf_zone(self, d, t, price=None):
+        """Dec 15: the 15m / 1H zone of direction d that price reached and that is still in play at t (latest first)."""
+        for z in reversed(self.zones):
+            if z["t"] >= t or z["d"] != d or z["tf"] not in ("15m", "1H") or (z["end"] is not None and t >= z["end"]):
+                continue
+            if MODE_5M == 2 and price is not None:
+                lo, hi = min(z["entry"], z["sl"]), max(z["entry"], z["sl"])
+                pad = (hi - lo) * 0.5
+                if not (lo - pad <= price <= hi + pad):
+                    continue
+            return z
+        return None
+
     def block(self, tf, d, t, counter=False, price=None):
         """None when the setup agrees with the bias, else (rule, text) saying why it is filtered."""
         if tf not in SETUP_TFS:
             return None
+        if tf == "5m" and MODE_5M and not self.htf_zone(d, t, price):
+            return ("9.6", f"5m is only for entries inside a 15m / 1H {'buy' if d == 1 else 'sell'} zone, and none is in play")
         side = "buy" if d == 1 else "sell"
         tr = self.trend(t)
         if USE_TREND and tr and tr != d:
