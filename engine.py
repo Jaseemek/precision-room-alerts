@@ -392,6 +392,9 @@ GUARD_TF = {"5m": "15m"}   # rule 8.7: 5m follows the 15m confirmation
 GUARD_TFS = ("15m", "5m")
 GUARD_WALL = False   # rule 8.7: True = no guard when 8.5 cancels the confirmation itself
 GUARD_LOCAL = 1   # 1: only after a rule 8.6 confirmation
+WALL_C_OB = False   # rule 3.15: an order flow whose C candle is an OB candle stands as that OB in rule 8.5
+WALL_READY = True   # rule 8.5: an OB stands as a wall from when its IDM is taken (Dec 11: the 21:30 OB, ready 16:30)
+WALL_SPENT = False   # rule 8.5: an order flow that reached its target no longer stands as a wall
 OF_ENTRY_BREAK = True   # rule 3b.9: order flow entry at the close of the candle that body-closes past B
 CT_GUARD = 2   # rule 8.7: after a counter confirmation, nothing the other way until the decisional OB / low breaks
 OF_C_OB = 0   # rule 3.15: an order flow whose C candle is an OB candle (body close past it within this many candles) is that OB
@@ -760,6 +763,18 @@ class Engine:
             else:
                 s.state = 0
 
+    def _c_ob_zone(self, d, j, i):
+        """The OF's C candle j (buy space: its low) is an OB candle: it took the previous candle's low, closed back above it,
+        and a body closed above its high within 3 candles. Returns the OB's entry edge (its high), else None."""
+        LB, HB, CB = self._LB[d], self._HB[d], self._CB[d]
+        if j is None or j < 1 or j >= i:
+            return None
+        if not (LB[j] < LB[j - 1] and CB[j] >= LB[j - 1]):
+            return None
+        if not any(CB[k] > HB[j] for k in range(j + 1, min(i, j + 3) + 1)):
+            return None
+        return HB[j]
+
     def _guardEnd(self, g, t):
         self.ctGuard.pop(g, None)
         for sp in reversed(self.guardSpans):
@@ -820,6 +835,7 @@ class Engine:
         self.ctLocalSpans = []
         self.ctGuard = {}
         self.pendOF = {}
+        self.readyOB = []
         self.guardSpans = []     # rule 8.7: [from, to, g, ctX, close, level]   # rule 8.6b: [from, to, dir] while a local counter-trade confirmation stands
         for i, k in enumerate(candles):
             close_t = k.t + self.tf_ms
@@ -1034,14 +1050,22 @@ class Engine:
                     if lo <= pf[1]:
                         self.pendOF[d] = None
                     elif lo <= pf[0]:
-                        self.taps.append((close_t, d, "order flow", d * pf[0], d * pf[1], self._target(d, d * pf[0])))
+                        ob = self._c_ob_zone(d, pf[2], i) if WALL_C_OB else None
+                        if ob:
+                            # rule 3.15 (Dec 15): C is an OB candle: the zone is that OB (Dec 10 21:30), not an order flow
+                            self.taps.append((close_t, d, "order block", d * ob, d * pf[1], self._target(d, d * ob)))
+                        else:
+                            self.taps.append((close_t, d, "order flow", d * pf[0], d * pf[1], self._target(d, d * pf[0])))
                         self.pendOF[d] = None
+            for x, d in [(x, 1) for x in self._allOB(1)] + [(x, -1) for x in self._allOB(-1)]:
+                if x.validNow:
+                    self.readyOB.append((close_t, d, "order block", d * x.entry, d * x.sl, self._target(d, d * x.entry), True))   # rule 8.5: an OB with its IDM taken stands as a wall
             for s, d in [(x, 1) for x in self._allOB(1)] + [(x, -1) for x in self._allOB(-1)] + [(self.ofBuy, 1), (self.ofSell, -1)]:
                 if s.kind == "order block" and s.watchNow and s.state == 3:
                     events.append(Event(k.t, close_t, s.kind, "watch", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 if s.entryNow:
                     if s.kind == "order flow" and OF_ENTRY_BREAK:
-                        self.pendOF[d] = (s.top, s.sl)   # rule 3b.9: a zone only once price trades back to B
+                        self.pendOF[d] = (s.top, s.sl, s.corrBar)   # rule 3b.9: a zone only once price trades back to B
                     else:
                         self.taps.append((close_t, d, s.kind, d * s.entry, d * s.sl, self._target(d, d * s.entry)))
                     events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
@@ -1127,8 +1151,8 @@ class Context:
         for tf in CTX_TFS:
             if tf not in engines:
                 continue
-            for (t, d, kind, entry, sl, tg) in engines[tf].taps:
-                end = fail = None
+            for (t, d, kind, entry, sl, tg, *wo) in engines[tf].taps + (getattr(engines[tf], 'readyOB', []) if WALL_READY else []):
+                end = fail = hit = None
                 lo, hi = 0, len(T)
                 while lo < hi:
                     m = (lo + hi) // 2
@@ -1143,6 +1167,7 @@ class Context:
                         break
                     if tg is not None and ((k.l < tg) if d == -1 else (k.h > tg)):
                         end = end or e
+                        hit = e
                         break                                  # the zone did its job
                     if end is None and ((k.h >= sl) if d == -1 else (k.l <= sl)):
                         end = e                                # stopped: no longer steering price
@@ -1158,7 +1183,7 @@ class Context:
                     if (k.c > sl) if d == -1 else (k.c < sl):
                         broken = k.t + 300000
                         break
-                self.zones.append(dict(t=t, d=d, kind=kind, entry=entry, sl=sl, tg=tg, tf=tf, end=end, fail=fail, broken=broken))
+                self.zones.append(dict(t=t, d=d, kind=kind, entry=entry, sl=sl, tg=tg, tf=tf, end=end, fail=fail, broken=broken, hit=hit, wall_only=bool(wo)))
         self.zones.sort(key=lambda z: z["t"])
 
     def trend(self, t):
@@ -1168,12 +1193,14 @@ class Context:
 
     def origin(self, tf, t):
         """9.2: the last zone (this timeframe or higher) that price reached and that is still steering price."""
-        live = [z for z in self.zones if z["t"] < t and CTX_TFS[z["tf"]] >= CTX_TFS[tf] and (z["end"] is None or t < z["end"])]
+        live = [z for z in self.zones if not z.get("wall_only") and z["t"] < t and CTX_TFS[z["tf"]] >= CTX_TFS[tf] and (z["end"] is None or t < z["end"])]
         return live[-1] if live else None
 
     def failed(self, tf, d, t):
         """9.4: a zone of this direction (15m, or this timeframe if higher) that failed in the last 24 hours."""
         for z in reversed(self.zones):
+            if z.get("wall_only"):
+                continue
             if z["d"] == d and z["fail"] and z["tf"] in FAIL_TFS and CTX_TFS[z["tf"]] >= CTX_TFS[tf] \
                     and z["fail"] < t <= z["fail"] + FAIL_HOLD:
                 return z
@@ -1188,6 +1215,8 @@ class Context:
                 continue
             if z["broken"] is not None and z["broken"] <= t:
                 continue
+            if WALL_SPENT and z["kind"] == "order flow" and z.get("hit") is not None and z["hit"] <= t:
+                continue   # rule 3.12.5: an order flow works until it takes its target; after that it is spent
             if (z["sl"] > price) if d == 1 else (z["sl"] < price):
                 if best is None or abs(z["sl"] - price) < abs(best["sl"] - price):
                     best = z
@@ -1204,6 +1233,12 @@ class Context:
                 w = None
         if w:
             side = "buy" if d == 1 else "sell"
+            if w["kind"] == "order flow":
+                # Dec 10 21:30: an order flow sharing its stop with a ready OB is that OB (name it as the trader sees it)
+                ob = next((z for z in self.zones if z["kind"] == "order block" and z["d"] == w["d"] and z["sl"] == w["sl"]
+                           and z["t"] < t and (z["broken"] is None or z["broken"] > t)), None)
+                if ob:
+                    w = ob
             return ("8.5", f"the {w['tf']} {'sell' if w['d'] == -1 else 'buy'} {'OB' if w['kind'] == 'order block' else 'order flow'} "
                            f"({_fmt(w['entry'])}, stop {_fmt(w['sl'])}) is still unbroken {'above' if d == 1 else 'below'}: "
                            f"this counter {side} is only a retrace into it")
@@ -1225,6 +1260,8 @@ class Context:
     def htf_zone(self, d, t, price=None):
         """Dec 15: the 15m / 1H zone of direction d that price reached and that is still in play at t (latest first)."""
         for z in reversed(self.zones):
+            if z.get("wall_only"):
+                continue
             if z["t"] >= t or z["d"] != d or z["tf"] not in ("15m", "1H") or (z["end"] is not None and t >= z["end"]):
                 continue
             if MODE_5M == 2 and price is not None:
