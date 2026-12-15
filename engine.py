@@ -35,6 +35,7 @@ class Settings:
     ob_sweep_valid: bool = False  # Dec 15: the OB candle must take the last valid (non-inside) candle's high / low
     ob_cluster: bool = True       # Dec 15: OBs that make their BOS on the same candle: only the deepest BOS, newest OB, counts
     ob_wick_kill: bool = True     # Dec 15: an OB fails on a wick past its candle, not only a body close (12-week replay +45R -> +52R)
+    sweep_prev: bool = True       # rule 3.9: the previous candle's high counts as the swept swing
     of_ob_idm: int = 4            # rule 3.9: an order flow whose A is an OB candle that swept a swing, and whose C is that OB's IDM, is liquidity (1, 2, 3 and 5 are looser trials)
     ob_inside_void: bool = True   # rule 1.1 in the OB: the correction must go past the last valid (non-inside) candle         # rule 3d.2: swing length for the liquidity lows / highs (0 = rule off)
 
@@ -577,6 +578,8 @@ class Engine:
         """Dec 15: the OB candle took liquidity: its high (sell) / low (buy) went past a swing high / low of the 48 candles before it."""
         LB = self._LB[d]
         j0 = x.startBar
+        if self.s.sweep_prev and j0 >= 2 and LB[j0 - 1] < LB[j0 - 2] and x.bot < LB[j0 - 1]:
+            return True   # the high right before the OB candle (a swing whose right side is the OB candle itself)
         return any(LB[j] < LB[j - 1] and LB[j] <= LB[j + 1] and x.bot < LB[j] for j in range(max(1, j0 - 47), j0 - 1))
 
     def _of_from_ob(self, d, s):
