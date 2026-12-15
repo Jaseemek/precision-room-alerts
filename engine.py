@@ -1065,7 +1065,7 @@ class Engine:
                     events.append(Event(k.t, close_t, s.kind, "watch", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 if s.entryNow:
                     if s.kind == "order flow" and OF_ENTRY_BREAK:
-                        self.pendOF[d] = (s.top, s.sl, s.corrBar)   # rule 3b.9: a zone only once price trades back to B
+                        self.pendOF[d] = (s.top, s.sl, s.corrBar, s.startBar)   # rule 3b.9: a zone only once price trades back to B
                     else:
                         self.taps.append((close_t, d, s.kind, d * s.entry, d * s.sl, self._target(d, d * s.entry)))
                     events.append(Event(k.t, close_t, s.kind, "entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
@@ -1073,6 +1073,12 @@ class Engine:
                     events.append(Event(k.t, close_t, s.kind, "early entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 elif s.validNow and s.htfOk:
                     events.append(Event(k.t, close_t, s.kind, "ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
+            # a held order flow ends like a setup waiting for B would: past max_bars, or replaced by a new A -> B on that
+            # side (Dec 15: the Dec 14 20:15 sell order flow, replaced on its own break candle). After the price-at-B check.
+            for d, g, of in ((1, self.legBuy, self.ofBuy), (-1, self.legSell, self.ofSell)):
+                pf = self.pendOF.get(d)
+                if pf and (g.reg or i - pf[3] > self.s.max_bars):
+                    self.pendOF[d] = None
                 elif s.validNow:
                     events.append(Event(k.t, close_t, s.kind, "early ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
         return events
