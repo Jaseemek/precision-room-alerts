@@ -383,8 +383,12 @@ class Leg:
 
 
 # ───────────── Order blocks and order flows (rulebook 3, 3.4, 3b) ─────────────
+CT_LOCAL_WALL = 2      # rule 8.6b: a higher-low counter confirmation beats the wall while price is below the zone
 CT_CHOCH = True    # rule 8.6: first a body close above the high that created the low
 CT_LOCAL = True    # rule 8.6: a higher low (bearish trend) / lower high (bullish) and a body close past the bounce between confirms a counter-trade
+CT_LOCAL_EX = 1  # rule 8.6d: after a higher-low counter confirmation, its OF is not OB liquidity and a newer OB may take over
+OB_LATE = 2      # rule 3.0d: after a higher-low counter confirmation, a late OB keeps its earlier move and pullback
+OB_WAIT_CT = 8   # rule 3.0d: candles an OB may wait for its body close after a higher-low counter confirmation
 OB_WAIT = 3   # rule 3.0c: candles after the OB candle allowed for the body close past it
 
 
@@ -572,13 +576,25 @@ class Engine:
                 l2 = self._obRef1[d]   # Dec 15: the candle swept must be a valid (non-inside) one (Dec 10 20:00)
             if s.pBar is None and l1 < l2 and c1 >= l2:
                 s.pTop, s.pBot, s.pBar, s.pTime, s.pMax = h1, l1, i - 1, t - self.tf_ms, h1
+                s.pMaxBar, s.pCorr, s.pCorrBar = i - 1, None, None
             if s.pBar is not None:
-                s.pMax = max(s.pMax, h)
+                pc, pcb = s.pCorr, s.pCorrBar
+                if h > s.pMax:
+                    s.pMax, s.pMaxBar, s.pCorr, s.pCorrBar = h, i, None, None
+                elif s.pCorr is None or l < s.pCorr:
+                    s.pCorr, s.pCorrBar = l, i
                 if c > s.pTop:
                     s.state = 1
                     s.top, s.bot = s.pTop, s.pBot
                     s.startBar, s.startTime = s.pBar, s.pTime
                     s.moveHi, s.moveBar = s.pMax, i
+                    # rule 3.0d (Dec 15): the move (a wick past the OB candle) and its pullback came before the
+                    # body close: keep them (15m 08:30 OB: move 08:45 3,700.98, pullback 09:15 3,691.93, BOS 10:15)
+                    if (OB_LATE and s.pMaxBar < i and s.pCorr is not None and s.pCorrBar > s.pMaxBar
+                            and s.pCorr < self._LB[d][s.pMaxBar] and (OB_LATE == 1 or (self.st.ctLocal and self.st._ctLocalDir == d))):
+                        s.state = 2
+                        s.moveBar = s.pMaxBar
+                        s.corrLow, s.corrBar = s.pCorr, s.pCorrBar
                     s.pBar = None
                     # the previous high (buy space) before the OB candle: the nearest candle with a higher high than both neighbours
                     HB = self._HB[d]
@@ -589,7 +605,7 @@ class Engine:
                             break
                     if s.strongLvl is None or c > s.strongLvl:
                         s.strong = True
-                elif l < s.pBot or i - s.pBar >= OB_WAIT:
+                elif l < s.pBot or i - s.pBar >= (OB_WAIT_CT if (self.st.ctLocal and self.st._ctLocalDir == d) else OB_WAIT):
                     s.pBar = None
 
     def _step_candidate(self, m, cand, d, waiting, a):
@@ -765,10 +781,18 @@ class Engine:
         self._HB = {1: H, -1: [-x for x in L]}
         self._LB = {1: L, -1: [-x for x in H]}
         self._CB = {1: [k.c for k in candles], -1: [-k.c for k in candles]}
+        self.ctLocalSpans = []   # rule 8.6b: [from, to, dir] while a local counter-trade confirmation stands
         for i, k in enumerate(candles):
             close_t = k.t + self.tf_ms
             st = self.st
             st.step(i, k.h, k.l, k.c)
+            sp = self.ctLocalSpans
+            if st.ctLocal and not (sp and sp[-1][1] is None and sp[-1][2] == st._ctLocalDir):
+                if sp and sp[-1][1] is None:
+                    sp[-1][1] = close_t
+                sp.append([close_t, None, st._ctLocalDir])
+            elif not st.ctLocal and sp and sp[-1][1] is None:
+                sp[-1][1] = close_t
             # higher-timeframe break times (this timeframe's own, for lower timeframes to read)
             if ((st.dbNow or st.dfNow) and st.trend == 1) or (st.ctNow and st.ctDir == 1):
                 self.bullBreakT = k.t
@@ -802,8 +826,9 @@ class Engine:
             if i <= 2:
                 continue
             ct = self.s.use_counter
-            buyOk = (not self.s.with_trend_only) or st.trend == 1 or (ct and st.ctDir == 1)
-            sellOk = (not self.s.with_trend_only) or st.trend == -1 or (ct and st.ctDir == -1)
+            # rule 8.6: a higher-low counter confirmation keeps counter setups allowed until it ends (Dec 15)
+            buyOk = (not self.s.with_trend_only) or st.trend == 1 or (ct and (st.ctDir == 1 or (st.ctLocal and st._ctLocalDir == 1)))
+            sellOk = (not self.s.with_trend_only) or st.trend == -1 or (ct and (st.ctDir == -1 or (st.ctLocal and st._ctLocalDir == -1)))
             if ct and st.ctNow:
                 events.append(Event(k.t, close_t, "counter-trade", "confirmed", st.ctDir, st.ctX, None, None, True))
             if st.dbNow:
@@ -887,7 +912,7 @@ class Engine:
                         m._took = False
                     stale = m.moveHi is not None and m.top is not None and m.moveHi - m.top >= self.s.stale_r * (m.top - m.bot)
                     if (self.s.ob_shadow_take and 1 <= m.state <= 3 and not (self.s.ob_shadow_take >= 3 and getattr(m, "_took", False))
-                            and (self.s.ob_shadow_take < 4 or stale) and (self.s.ob_shadow_take != 5 or self.tf_ms <= 15 * 60000)):
+                            and (self.s.ob_shadow_take < 4 or stale or (CT_LOCAL_EX and self.st.ctLocal and self.st._ctLocalDir == d)) and (self.s.ob_shadow_take != 5 or self.tf_ms <= 15 * 60000)):
                         # Dec 15: a newer strong OB nearer to price that made its BOS replaces the one still waiting
                         # (Dec 14 15m: the 08:00 sell OB took over from the 05:45 one, whose IDM was never taken)
                         cand = [x for x in self.shadow[d] if x.state == 3 and x.startBar > m.startBar and x.bot >= m.top
@@ -919,7 +944,8 @@ class Engine:
                         s.state = 0
                         s.validNow = s.entryNow = s.earlyEntryNow = False
                         continue
-                    if live and s.sl is not None and self.s.of_ob_idm != 5 and any(abs(s.sl - v) < 1e-6 and (self.s.of_ob_idm == 1 or (self.s.of_ob_idm == 2 and bo <= v <= tp)
+                    ctl = CT_LOCAL_EX and self.st.ctLocal and self.st._ctLocalDir == d   # rule 8.6d: not liquidity after a counter confirmation
+                    if live and not ctl and s.sl is not None and self.s.of_ob_idm != 5 and any(abs(s.sl - v) < 1e-6 and (self.s.of_ob_idm == 1 or (self.s.of_ob_idm == 2 and bo <= v <= tp)
                                                                      or (self.s.of_ob_idm >= 3 and abs(s.bot - bo) < 1e-6)) for v, bo, tp in self.obIdm[d]):
                         s.state = 0
                         s.validNow = s.entryNow = s.earlyEntryNow = False
@@ -1089,6 +1115,12 @@ class Context:
     def counter_block(self, tf, d, t, price):
         """8.5 for counter-trade confirmations and counter-trend setups: None, or (rule, text)."""
         w = self.wall(tf, d, t, price)
+        if w and CT_LOCAL_WALL and tf in self.engines and any(
+                x[2] == d and x[0] <= t and (x[1] is None or t < x[1]) for x in getattr(self.engines[tf], "ctLocalSpans", [])):
+            # rule 8.6b: after a higher-low counter confirmation, its setups are not a retrace (Dec 15),
+            # unless price is already inside the zone (Dec 11 17:30: 3,735 inside the sell zone from 3,730.51)
+            if CT_LOCAL_WALL == 1 or (price - w["entry"]) * d < 0:
+                w = None
         if w:
             side = "buy" if d == 1 else "sell"
             return ("8.5", f"the {w['tf']} {'sell' if w['d'] == -1 else 'buy'} {'OB' if w['kind'] == 'order block' else 'order flow'} "
