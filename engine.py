@@ -35,7 +35,7 @@ class Settings:
     ob_sweep_valid: bool = False  # Dec 15: the OB candle must take the last valid (non-inside) candle's high / low
     ob_cluster: bool = True       # Dec 15: OBs that make their BOS on the same candle: only the deepest BOS, newest OB, counts
     ob_wick_kill: bool = True     # Dec 15: an OB fails on a wick past its candle, not only a body close (12-week replay +45R -> +52R)
-    of_ob_idm: int = 0            # rule 3.9 (trial, off): an order flow whose C is an OB's IDM is liquidity. 1 = any such OB, 2 = only when C is inside the OB candle
+    of_ob_idm: int = 4            # rule 3.9: an order flow whose A is an OB candle that swept a swing, and whose C is that OB's IDM, is liquidity (1, 2, 3 and 5 are looser trials)
     ob_inside_void: bool = True   # rule 1.1 in the OB: the correction must go past the last valid (non-inside) candle         # rule 3d.2: swing length for the liquidity lows / highs (0 = rule off)
 
 
@@ -367,6 +367,7 @@ class Engine:
         self._obRef = {}
         self._obRef1 = {}
         self._HB = {1: [], -1: []}
+        self._LB = {1: [], -1: []}
         self.shadow = {1: [], -1: []}           # rule 3.9: every OB followed to its BOS, only to know its IDM
         self.shadowScout = {1: Setup("order block"), -1: Setup("order block")}
         self.obIdm = {1: [], -1: []}            # IDMs (buy space) of OBs that made their BOS
@@ -572,6 +573,37 @@ class Engine:
             self.voidBuy, self.sweptHBar = 3, min(bh)
             self.nowH = min(bh)
 
+    def _swept(self, d, x):
+        """Dec 15: the OB candle took liquidity: its high (sell) / low (buy) went past a swing high / low of the 48 candles before it."""
+        LB = self._LB[d]
+        j0 = x.startBar
+        return any(LB[j] < LB[j - 1] and LB[j] <= LB[j + 1] and x.bot < LB[j] for j in range(max(1, j0 - 47), j0 - 1))
+
+    def _of_from_ob(self, d, s):
+        """Rule 3.9, light form (Pine): the order flow's A candle is an OB candle (it took the previous candle's high (sell) /
+        low (buy), closed back, and a body closed past it within 3 candles) that also swept a swing of the 48 candles before it."""
+        LB, HB, CB = self._LB[d], self._HB[d], self._CB[d]
+        ia = next((j for j in range(s.startBar, max(1, s.startBar - 200), -1) if LB[j] == s.bot), None)
+        if ia is None or ia < 2 or ia + 1 >= len(CB):
+            return False
+        if not (LB[ia] < LB[ia - 1] and CB[ia] >= LB[ia - 1]):
+            return False
+        if not any(CB[k] > HB[ia] for k in range(ia + 1, min(len(CB), ia + 4))):
+            return False
+        if not any(LB[j] < LB[j - 1] and LB[j] <= LB[j + 1] and LB[ia] < LB[j] for j in range(max(1, ia - 47), ia - 1)):
+            return False
+        # the OB's IDM (its first correction's extreme before the BOS) must be this order flow's C
+        n = len(CB) - 1
+        kc = next((k for k in range(ia + 2, n + 1) if LB[k] < LB[k - 1]), None)
+        if kc is None or kc >= n or abs(min(LB[kc:n]) - s.sl) > 1e-6:
+            return False
+        if self.s.ob_strong:
+            # strong high (rule 3.12): a body close past the previous high (buy space) before the OB candle, by the break of B
+            prev = next((HB[j] for j in range(ia - 1, max(1, ia - 40), -1) if HB[j] > HB[j - 1] and HB[j] >= HB[j + 1]), None)
+            if prev is not None and not any(CB[k] > prev for k in range(ia + 1, len(CB))):
+                return False
+        return True
+
     def _allOB(self, d):
         if self.s.ob_multi:
             return self.obs[d]
@@ -652,6 +684,8 @@ class Engine:
         H = [k.h for k in candles]
         L = [k.l for k in candles]
         self._HB = {1: H, -1: [-x for x in L]}
+        self._LB = {1: L, -1: [-x for x in H]}
+        self._CB = {1: [k.c for k in candles], -1: [-k.c for k in candles]}
         for i, k in enumerate(candles):
             close_t = k.t + self.tf_ms
             st = self.st
@@ -732,7 +766,8 @@ class Engine:
                             x.state = 0
                             x.watchNow = x.validNow = x.entryNow = x.earlyEntryNow = False
                         if x.state == 3 and all(v[0] != x.recLow for v in self.obIdm[d]):
-                            self.obIdm[d] = (self.obIdm[d] + [(x.recLow, x.bot, x.top)])[-20:]
+                            if self.s.of_ob_idm != 4 or self._swept(d, x):
+                                self.obIdm[d] = (self.obIdm[d] + [(x.recLow, x.bot, x.top)])[-20:]
                     # Dec 14 13:30: OBs 06:30, 08:00, 11:30, 12:30 all broke on one candle. The OB is the one whose move
                     # made the low that broke (deepest BOS), the newest of those; the others are its IDM / liquidity
                     fresh = [x for x in fresh if x.state >= 3]
@@ -770,7 +805,8 @@ class Engine:
                     self.shadow[d] = [x for x in lst if 1 <= x.state <= 3][-12:]
                     for x in self.shadow[d]:
                         if x.state == 3 and all(v[0] != x.recLow for v in self.obIdm[d]):
-                            self.obIdm[d] = (self.obIdm[d] + [(x.recLow, x.bot, x.top)])[-20:]
+                            if self.s.of_ob_idm != 4 or self._swept(d, x):
+                                self.obIdm[d] = (self.obIdm[d] + [(x.recLow, x.bot, x.top)])[-20:]
             self.legBuy.step(i, k.t, c0.h, c0.l)
             self.legSell.step(i, k.t, -c0.l, -c0.h)
             self._step_of(self.ofBuy, 1, i, k.t, c0.h, c0.l, c0.c, self.legBuy, buyOk)
@@ -780,8 +816,12 @@ class Engine:
                 # OB's BOS): price is meant to take it on its way into the OB, so it is liquidity, not an entry
                 for s, d in ((self.ofBuy, 1), (self.ofSell, -1)):
                     live = s.state == 4 or s.validNow or s.entryNow or s.earlyEntryNow
-                    if live and s.sl is not None and any(abs(s.sl - v) < 1e-6 and (self.s.of_ob_idm == 1 or (self.s.of_ob_idm == 2 and bo <= v <= tp)
-                                                                     or (self.s.of_ob_idm == 3 and abs(s.bot - bo) < 1e-6)) for v, bo, tp in self.obIdm[d]):
+                    if live and self.s.of_ob_idm == 5 and self._of_from_ob(d, s):
+                        s.state = 0
+                        s.validNow = s.entryNow = s.earlyEntryNow = False
+                        continue
+                    if live and s.sl is not None and self.s.of_ob_idm != 5 and any(abs(s.sl - v) < 1e-6 and (self.s.of_ob_idm == 1 or (self.s.of_ob_idm == 2 and bo <= v <= tp)
+                                                                     or (self.s.of_ob_idm >= 3 and abs(s.bot - bo) < 1e-6)) for v, bo, tp in self.obIdm[d]):
                         s.state = 0
                         s.validNow = s.entryNow = s.earlyEntryNow = False
             if self.s.sweep_piv:
