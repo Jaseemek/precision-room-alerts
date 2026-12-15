@@ -161,7 +161,9 @@ class Structure:
                 self.ctX = h if bear else l
             if (l < self.refL) if bear else (h > self.refH):
                 self.ctPhase = 2
+                self.ctCorr = l if bear else h
         elif self.ctPhase == 2:
+            self.ctCorr = min(self.ctCorr, l) if bear else max(self.ctCorr, h)
             if (c > self.ctX) if bear else (c < self.ctX):
                 self.ctPhase = 3
                 self.ctDir = -self.trend
@@ -204,10 +206,12 @@ class Structure:
         if self._pl is not None and L < self._pl:
             self._pl, self._ph, self._arm = L, None, None   # the low was taken: start again
             self._h0, self._choch = self._lastPivH, False
-        if self._pl is not None and self._h0 is not None and C > self._h0:
+        if self._pl is not None and self._h0 is not None and C > self._h0 and not self._choch:
             self._choch = True
+            if CT_AFTER_CHOCH:
+                self._ph, self._arm = None, None   # rule 8.6: X is a high made after the CHoCH (Dec 11 12:15: X 3,657.8 came before it)
         if self._arm is not None and C > self._arm:
-            if not (self.ctLocal and self._ctLocalDir == d):
+            if not (self.ctLocal and self._ctLocalDir == d) and not (CT_DEFER8 and self.ctPhase in (1, 2)):
                 self._ctLocalDir = d
                 self.ctPhase, self.ctDir, self.ctNow, self.ctLocal = 3, d, True, True
                 self._ctLow = self._armLow
@@ -384,6 +388,14 @@ class Leg:
 
 # ───────────── Order blocks and order flows (rulebook 3, 3.4, 3b) ─────────────
 CT_LOCAL_WALL = 2      # rule 8.6b: a higher-low counter confirmation beats the wall while price is below the zone
+GUARD_TF = {"5m": "15m"}   # rule 8.7: 5m follows the 15m confirmation
+GUARD_TFS = ("15m", "5m")
+GUARD_WALL = False   # rule 8.7: True = no guard when 8.5 cancels the confirmation itself
+GUARD_LOCAL = 1   # 1: only after a rule 8.6 confirmation
+CT_GUARD = 2   # rule 8.7: after a counter confirmation, nothing the other way until the decisional OB / low breaks
+OF_C_OB = 0   # rule 3.15: an order flow whose C candle is an OB candle (body close past it within this many candles) is that OB
+CT_DEFER8 = True   # rule 8.6: while rule 8 (IDM taken, X, correction) is under way, it decides (Dec 11: 17:00, not 14:45)
+CT_AFTER_CHOCH = True   # rule 8.6 (Dec 15 evening): the bounce high X must come after the CHoCH
 CT_CHOCH = True    # rule 8.6: first a body close above the high that created the low
 CT_LOCAL = True    # rule 8.6: a higher low (bearish trend) / lower high (bullish) and a body close past the bounce between confirms a counter-trade
 CT_LOCAL_EX = 1  # rule 8.6d: after a higher-low counter confirmation, its OF is not OB liquidity and a newer OB may take over
@@ -729,7 +741,9 @@ class Engine:
         if c <= s.brk and h > s.brk:
             s.brk = h   # rule 3b.4: a wick swept B: the body must now close past that wick
         elif c > s.brk:
-            if trendOk and s.pullOk:
+            if OF_C_OB and self._c_is_ob(s, d, i):
+                s.state = 0   # rule 3.15: C is an OB candle: that is the OB, not an order flow (Dec 10 21:30)
+            elif trendOk and s.pullOk:
                 s.state = 4
                 s.validNow = True
                 s.entry = s.top
@@ -741,6 +755,24 @@ class Engine:
                 self._check_htf(s, d)
             else:
                 s.state = 0
+
+    def _guardEnd(self, g, t):
+        self.ctGuard.pop(g, None)
+        for sp in reversed(self.guardSpans):
+            if sp[2] == g and sp[1] is None:
+                sp[1] = t
+                break
+
+    def _c_is_ob(self, s, d, i):
+        """Rule 3.15 (Dec 15): the order flow's C candle took the previous candle's low (buy space), closed back above it,
+        and a body closed above its high within OB_WAIT candles: an OB candle."""
+        LB, HB, CB = self._LB[d], self._HB[d], self._CB[d]
+        j = next((k for k in range(i, max(1, s.startBar), -1) if LB[k] == s.corrLow), None)
+        if j is None or j < 1:
+            return False
+        if not (LB[j] < LB[j - 1] and CB[j] >= LB[j - 1]):
+            return False
+        return any(CB[k] > HB[j] for k in range(j + 1, min(i, j + OF_C_OB) + 1))
 
     def _step_of(self, s, d, i, t, h, l, c, g, trendOk):
         s.validNow = s.entryNow = s.earlyEntryNow = False
@@ -781,7 +813,9 @@ class Engine:
         self._HB = {1: H, -1: [-x for x in L]}
         self._LB = {1: L, -1: [-x for x in H]}
         self._CB = {1: [k.c for k in candles], -1: [-k.c for k in candles]}
-        self.ctLocalSpans = []   # rule 8.6b: [from, to, dir] while a local counter-trade confirmation stands
+        self.ctLocalSpans = []
+        self.ctGuard = {}
+        self.guardSpans = []     # rule 8.7: [from, to, g, ctX, close, level]   # rule 8.6b: [from, to, dir] while a local counter-trade confirmation stands
         for i, k in enumerate(candles):
             close_t = k.t + self.tf_ms
             st = self.st
@@ -826,9 +860,39 @@ class Engine:
             if i <= 2:
                 continue
             ct = self.s.use_counter
+            # rule 8.7 (Dec 15 evening): after a counter confirmation of direction g, no setups the other way until a
+            # body closes past the decisional level: the last OB of direction g since, else the confirmation's low
+            G = self.ctGuard
+            if st.dbNow or st.dfNow:
+                for gg in list(G):
+                    self._guardEnd(gg, close_t)
+            if CT_GUARD and st.ctNow and st.ctDir:
+                g = st.ctDir
+                lv = st._ctLow if (st.ctLocal and st._ctLocalDir == g and st._ctLow is not None) else (
+                    (st.ctCorr if g == 1 else -st.ctCorr) if getattr(st, "ctCorr", None) is not None else None)
+                for gg in list(G):
+                    self._guardEnd(gg, close_t)
+                if lv is not None:
+                    G[g] = [lv, i]
+                    if GUARD_LOCAL == 0 or (st.ctLocal and st._ctLocalDir == g):
+                        self.guardSpans.append([close_t, None, g, st.ctX, k.c, lv])
+            for g in list(G):
+                lv, since = G[g]
+                for x in self._allOB(g) + self.shadow.get(g, []):
+                    if x.state >= 3 and x.bosBar is not None and x.bosBar >= since and x.startBar >= since - 8 and x.bot > lv:
+                        lv = x.bot
+                G[g][0] = lv
+                if self.guardSpans and self.guardSpans[-1][2] == g:
+                    self.guardSpans[-1][5] = lv
+                if self._CB[g][i] < lv:
+                    self._guardEnd(g, close_t)
             # rule 8.6: a higher-low counter confirmation keeps counter setups allowed until it ends (Dec 15)
             buyOk = (not self.s.with_trend_only) or st.trend == 1 or (ct and (st.ctDir == 1 or (st.ctLocal and st._ctLocalDir == 1)))
             sellOk = (not self.s.with_trend_only) or st.trend == -1 or (ct and (st.ctDir == -1 or (st.ctLocal and st._ctLocalDir == -1)))
+            if CT_GUARD == 1 and 1 in G:
+                sellOk = False
+            if CT_GUARD == 1 and -1 in G:
+                buyOk = False
             if ct and st.ctNow:
                 events.append(Event(k.t, close_t, "counter-trade", "confirmed", st.ctDir, st.ctX, None, None, True))
             if st.dbNow:
@@ -1128,6 +1192,19 @@ class Context:
                            f"this counter {side} is only a retrace into it")
         return None
 
+    def guard_block(self, tf, d, t):
+        """Rule 8.7: a counter confirmation the other way (not itself cancelled by 8.5) stands, and price has not
+        body-closed past its decisional level (the last OB since, else the confirmation's low)."""
+        e = self.engines.get(GUARD_TF.get(tf, tf))
+        for a, b, g, x, cl, lv in reversed(getattr(e, "guardSpans", []) if e else []):
+            if g == -d and a <= t and (b is None or t < b):
+                if GUARD_WALL and self.counter_block(GUARD_TF.get(tf, tf), g, a, cl):
+                    return None
+                side = "sell" if d == -1 else "buy"
+                return ("8.7", f"a counter {'buy' if g == 1 else 'sell'} was confirmed ({_hm(a)}): no {side}s until a close "
+                               f"{'below' if g == 1 else 'above'} {_fmt(lv * g)}")
+        return None
+
     def htf_zone(self, d, t, price=None):
         """Dec 15: the 15m / 1H zone of direction d that price reached and that is still in play at t (latest first)."""
         for z in reversed(self.zones):
@@ -1160,6 +1237,10 @@ class Context:
             cb = self.counter_block(tf, d, t, price)
             if cb:
                 return cb
+        if not counter and CT_GUARD == 2 and tf in GUARD_TFS:
+            gb = self.guard_block(tf, d, t)
+            if gb:
+                return gb
         f = self.failed(tf, d, t) if USE_FAILED else None
         if f:
             return ("9.4", f"the {f['tf']} {side} {'OB' if f['kind'] == 'order block' else 'order flow'} at {_fmt(f['entry'])} "
