@@ -30,6 +30,7 @@ class Settings:
     ob_takeover: bool = False  # rule 3.6: a newer OB with its own BOS replaces one still waiting for its IDM
     stale_r: float = 3.0       # rule 3.6: the old OB is stale once price ran this many R past it
     sweep_piv: int = 3
+    of_ob_idm: int = 0            # rule 3.9 (trial, off): an order flow whose C is an OB's IDM is liquidity. 1 = any such OB, 2 = only when C is inside the OB candle
     ob_inside_void: bool = True   # rule 1.1 in the OB: the correction must go past the last valid (non-inside) candle         # rule 3d.2: swing length for the liquidity lows / highs (0 = rule off)
 
 
@@ -357,6 +358,9 @@ class Setup:
 class Engine:
     def __init__(self, tf_ms, settings=None, htf_ms=None, htf_breaks=None):
         self._obRef = {}
+        self.shadow = {1: [], -1: []}           # rule 3.9: every OB followed to its BOS, only to know its IDM
+        self.shadowScout = {1: Setup("order block"), -1: Setup("order block")}
+        self.obIdm = {1: [], -1: []}            # IDMs (buy space) of OBs that made their BOS
         """htf_breaks: list of (htf_close_time, bullBreakT, bearBreakT) from the higher timeframe, oldest first.
         Pass None when this timeframe has no higher-timeframe check (15m and above)."""
         self.s = settings or Settings()
@@ -681,10 +685,32 @@ class Engine:
                 self._step_ob(m, d, *a)
                 if self.s.ob_takeover:
                     self._step_candidate(m, cand, d, waiting, a)
+            if self.s.of_ob_idm:
+                for d, a in ((1, argsB), (-1, argsS)):
+                    lst = self.shadow[d]
+                    for x in lst:
+                        self._step_ob(x, d, *a[:-1], True)
+                    sc = self.shadowScout[d]
+                    self._step_ob(sc, d, *a[:-1], True)
+                    if sc.state >= 1:
+                        lst.append(sc)
+                        self.shadowScout[d] = Setup("order block")
+                    self.shadow[d] = [x for x in lst if 1 <= x.state <= 3][-12:]
+                    for x in self.shadow[d]:
+                        if x.state == 3 and all(v[0] != x.recLow for v in self.obIdm[d]):
+                            self.obIdm[d] = (self.obIdm[d] + [(x.recLow, x.bot, x.top)])[-20:]
             self.legBuy.step(i, k.t, c0.h, c0.l)
             self.legSell.step(i, k.t, -c0.l, -c0.h)
             self._step_of(self.ofBuy, 1, i, k.t, c0.h, c0.l, c0.c, self.legBuy, buyOk)
             self._step_of(self.ofSell, -1, i, k.t, -c0.l, -c0.h, -c0.c, self.legSell, sellOk)
+            if self.s.of_ob_idm:
+                # rule 3.9 (Dec 15): the order flow's C is the IDM of an OB (the recent high / low that created the
+                # OB's BOS): price is meant to take it on its way into the OB, so it is liquidity, not an entry
+                for s, d in ((self.ofBuy, 1), (self.ofSell, -1)):
+                    live = s.state == 4 or s.validNow or s.entryNow or s.earlyEntryNow
+                    if live and s.sl is not None and any(abs(s.sl - v) < 1e-6 and (self.s.of_ob_idm == 1 or bo <= v <= tp) for v, bo, tp in self.obIdm[d]):
+                        s.state = 0
+                        s.validNow = s.entryNow = s.earlyEntryNow = False
             if self.s.sweep_piv:
                 # a sweep that flips structure (DF) is the real turn, not a liquidity grab: nothing is voided
                 # (Dec 10 15m: the sell order flow 3,730.51 broke the low with the DF and was the zone in charge)
