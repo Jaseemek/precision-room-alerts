@@ -86,6 +86,10 @@ class Structure:
         self._ctLow = None                      # rule 8.6: the higher low the local confirmation was built on
         self._armLow = None
         self._lastPivL = None
+        self._lastPivH = None                   # rule 8.6: the last 2-candle swing high (counter buy space)
+        self._ctLocalDir = 0
+        self._h0 = None                         # rule 8.6: the high that created the current low
+        self._choch = False                     # rule 8.6: a body close above it
         # rule 1.10: a wick past the confirmed high / low makes a new one with its own IDM
         self.extSwBar = None
         self.swSet = False
@@ -108,6 +112,8 @@ class Structure:
             self.protP, self.protBar = l, i
             return
         if h <= self.refH and l >= self.refL:
+            if CT_LOCAL:
+                self._ct_local(i, h, l, c)   # rule 8.6 reads raw swings: it sees inside candles too
             return  # inside candle: void
         if l < self.refL:
             self.pLcLowP, self.pLcLowBar = self.lcLowP, self.lcLowBar
@@ -174,17 +180,20 @@ class Structure:
             self.ctLocal = False
         b = self._bars
         b.append((H, L))
-        if len(b) > 3:
+        if len(b) > 5:
             b.pop(0)
-        if len(b) == 3:
-            (h2, l2), (h1, l1), _ = b
+        if len(b) == 5 and b[2][0] > b[1][0] and b[2][0] > b[0][0] and b[2][0] >= b[3][0] and b[2][0] >= H:
+            self._lastPivH = b[2][0]           # the high that creates a low: a 2-candle swing high
+        if len(b) >= 3:
+            (h2, l2), (h1, l1), _ = b[-3:]
             if l1 < l2 and l1 <= L:           # a swing low at the previous candle
                 self._lastPivL = l1
-                if self._pl is not None and l1 > self._pl and self._ph is not None:
+                if self._pl is not None and l1 > self._pl and self._ph is not None and (self._choch or not CT_CHOCH):
                     self._arm = self._ph      # a higher low: X = the bounce high between
                     self._armLow = l1
-                else:
+                elif self._pl is None or l1 <= self._pl:
                     self._pl, self._ph, self._arm = l1, None, None
+                    self._h0, self._choch = self._lastPivH, False
             if h1 > h2 and h1 >= H and self._pl is not None:
                 if self._ph is None or h1 > self._ph:
                     self._ph = h1
@@ -194,8 +203,12 @@ class Structure:
             self.ctLocal, self._ctLow = False, None          # the low under the local confirmation was taken: it is over
         if self._pl is not None and L < self._pl:
             self._pl, self._ph, self._arm = L, None, None   # the low was taken: start again
+            self._h0, self._choch = self._lastPivH, False
+        if self._pl is not None and self._h0 is not None and C > self._h0:
+            self._choch = True
         if self._arm is not None and C > self._arm:
-            if not (self.ctPhase == 3 and self.ctDir == d and self.ctLocal):
+            if not (self.ctLocal and self._ctLocalDir == d):
+                self._ctLocalDir = d
                 self.ctPhase, self.ctDir, self.ctNow, self.ctLocal = 3, d, True, True
                 self._ctLow = self._armLow
                 self._lastPivL = None
@@ -370,6 +383,7 @@ class Leg:
 
 
 # ───────────── Order blocks and order flows (rulebook 3, 3.4, 3b) ─────────────
+CT_CHOCH = True    # rule 8.6: first a body close above the high that created the low
 CT_LOCAL = True    # rule 8.6: a higher low (bearish trend) / lower high (bullish) and a body close past the bounce between confirms a counter-trade
 OB_WAIT = 3   # rule 3.0c: candles after the OB candle allowed for the body close past it
 
