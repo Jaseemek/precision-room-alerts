@@ -23,3 +23,8 @@ with body `{"ref":"main"}` and headers `Authorization: Bearer <fine-grained toke
 An OB you see on the TradingView chart that the bot's own price feed did not form (Dec 16: the 13:00 sell OB). Add it to
 `watch.json` with its IDM, entry, stop and target (IST times); the bot then sends "IDM taken", "entry" and the result to
 Telegram, like its own setups. Prices are the chart's.
+
+## The trader's chart checks (`golden.py`)
+Every OB the trader marked on a chart is a check: `python3 golden.py` (saved prices) or `python3 golden.py --refresh`.
+GitHub runs it on every push. PASS = the bot finds the trader's OB, candle, zone and IDM; KNOWN = a difference we
+understand (reported, not failing); FAIL = a change broke something the trader taught.

@@ -26,6 +26,9 @@ SYMBOL = "XAUUSD"
 # timeframe -> minutes. Every timeframe is built from the same 5m candles, so one data request per run is enough.
 TIMEFRAMES = {"15m": 15, "5m": 5, "1H": 60, "4H": 240, "1D": 1440}
 HTF_FOR = {"5m": "15m"}          # rulebook 3.4: 5m setups need a 15m break first
+# Dec 17 (trader's 4H / daily Dec 2 bullish OB): on 4H and daily a newer OB with a later BOS takes over (rule 3.13), and
+# replaces one that took over when its move goes past it (rule 3.1). On 15m / 5m these cost money in replays: off there.
+HTF_SETTINGS = {"4H": dict(ob_shadow_take=3, took_beyond=1), "1D": dict(ob_shadow_take=3, took_beyond=1)}
 IST = timezone(timedelta(hours=5, minutes=30))
 API = "https://api.twelvedata.com/time_series"
 
@@ -565,7 +568,7 @@ def main():
         if not candles:
             continue
         htf = HTF_FOR.get(tf)
-        eng = Engine(minutes * 60000, Settings(),
+        eng = Engine(minutes * 60000, Settings(**HTF_SETTINGS.get(tf, {})),
                      htf_ms=TIMEFRAMES[htf] * 60000 if htf else None,
                      htf_breaks=engines[htf].breaks if htf and htf in engines else None)
         events = eng.run(candles)

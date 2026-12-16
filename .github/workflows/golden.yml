@@ -1,0 +1,17 @@
+name: Trader's chart checks
+
+# Runs golden.py (the trader's marked OBs) on every push: a change that breaks one of them shows a red cross on GitHub.
+on:
+  push:
+    branches: [main]
+
+jobs:
+  golden:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python golden.py

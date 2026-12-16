@@ -37,6 +37,7 @@ class Settings:
     ob_cluster: bool = True       # Dec 15: OBs that make their BOS on the same candle: only the deepest BOS, newest OB, counts
     ob_wick_kill: bool = True     # Dec 15: an OB fails on a wick past its candle, not only a body close (12-week replay +45R -> +52R)
     ob_corr_sep: int = 2          # rule 3.14: a correction made by the candle that made the move's extreme is no pullback: no BOS / IDM yet (1: stricter trial)
+    took_beyond: int = -1          # -1: the module's TOOK_BEYOND; 4H / daily use 1 (Dec 17, trader's Dec 2 OB)
     ob_shadow_take: int = 5        # rule 3.13: on 15m / 5m, once the waiting OB is stale (price ran 3R past it without its IDM), the oldest newer strong OB nearer to price that makes its BOS takes over, then stays (1-4: trials)
     sweep_prev: bool = True       # rule 3.9: the previous candle's high counts as the swept swing
     of_ob_idm: int = 4            # rule 3.9: an order flow whose A is an OB candle that swept a swing, and whose C is that OB's IDM, is liquidity (1, 2, 3 and 5 are looser trials)
@@ -1150,6 +1151,7 @@ class Engine:
                         m._took = False
                     stale = m.moveHi is not None and m.top is not None and m.moveHi - m.top >= self.s.stale_r * (m.top - m.bot)
                     took = self.s.ob_shadow_take >= 3 and getattr(m, "_took", False)
+                    TOOK_BEYOND = self.s.took_beyond if self.s.took_beyond >= 0 else globals()["TOOK_BEYOND"]
                     if (self.s.ob_shadow_take and 1 <= m.state <= 3 and (not took or TOOK_BEYOND)
                             and (not TAKE_AFTER_BOS or (m.state == 3 and getattr(m, "bosAt", i) < i))
                             and (self.s.ob_shadow_take < 4 or stale or (CT_LOCAL_EX and self.st.ctLocal and self.st._ctLocalDir == d)) and (self.s.ob_shadow_take != 5 or self.tf_ms <= 15 * 60000)):
