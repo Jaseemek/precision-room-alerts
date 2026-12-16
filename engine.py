@@ -401,6 +401,7 @@ DEBUG_EXT = False
 TOOK_BEYOND = False   # rule 3.13 (Dec 16): a newer OB whose move went past the took-over OB's move replaces it
 SUB_ORDER = False   # rule 3.14b: use the 5m candles' order inside a 15m / 1H candle for the OB's BOS
 GUARD_TGT_LEN = 8   # rule 8.7b: candles each side of the counter's target high / low
+OF_EXT = 0             # Nov 11: the A -> B move must first take an earlier low / high (external liquidity)
 OF_WEAK = 0            # Nov 11: also need weak (no-strength) liquidity beyond B (1 any, 2 the nearest)
 OF_FVG_FILL = 0        # Nov 11 (trader): an order flow whose C filled the move's FVG is not rule 3.9 liquidity (trial)
 GUARD_EXT_FVG = True   # rule 8.7b (Dec 16, trader): filling the extreme OB's FVG (OB held) ends the counter guard
@@ -740,6 +741,13 @@ class Engine:
                                       for k in range(ia + 1, ib))
         if not fvg:
             return False
+        if OF_EXT:
+            # Nov 11 (trader): the A -> B move first took an earlier low (sell) / high (buy): external liquidity, made
+            # before A and untaken until this move. Then the raise to C only fills the FVG, and price goes on to the lows below.
+            bh = HB[ib]
+            if not any(HB[j] > HB[j - 1] and HB[j] >= HB[j + 1] and HB[j] < bh and max(HB[j + 1:ia + 1]) < HB[j]
+                       for j in range(max(1, ia - 200), ia)):
+                return False
         if not OF_WEAK:
             return True
         # Nov 11 (trader): the liquidity beyond B is weak: lows (sell) / highs (buy) that never created a break of the
@@ -1176,6 +1184,7 @@ class Engine:
                         continue
                     ctl = CT_LOCAL_EX and self.st.ctLocal and self.st._ctLocalDir == d   # rule 8.6d: not liquidity after a counter confirmation
                     if live and not ctl and s.sl is not None and OF_FVG_FILL and self._c_fills_fvg(d, s):
+                        s.info = dict(s.info or {}, fvg_chain=True)   # not held under the zone above either (rule 3.16)
                         continue   # Nov 11 (trader): C is the raise that filled the move's FVG, not liquidity
                     if live and not ctl and s.sl is not None and self.s.of_ob_idm != 5 and any(abs(s.sl - v) < 1e-6 and (self.s.of_ob_idm == 1 or (self.s.of_ob_idm == 2 and bo <= v <= tp)
                                                                      or (self.s.of_ob_idm >= 3 and abs(s.bot - bo) < 1e-6)) for v, bo, tp in self.obIdm[d]):
@@ -1258,6 +1267,8 @@ class Engine:
                         continue
                     if first(x.d, r.entry, r.sl, r.close_t, x.close_t) == (None, None):
                         pend = r
+                if pend is not None and OF_EXT and (x.why or {}).get("fvg_chain"):
+                    pend = None   # Nov 11 (trader): the raise only filled the FVG; the zone above is not going to be mitigated
                 if pend is not None:
                     armed.add(id(pend))
                     out.append(Event(x.t, x.close_t, x.kind, "held", x.d, x.entry, x.sl, x.tp, x.counter,
