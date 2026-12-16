@@ -6,6 +6,7 @@ met, waiting for price at the entry) and "entry" (price reached the entry).
 
 Sells use the same trick as the Pine script: prices are negated ("buy space"), so one routine serves both.
 """
+import bisect
 from dataclasses import dataclass, field
 
 
@@ -405,6 +406,8 @@ OB_CORR_PULL = True   # rule 3.14 (Dec 16, trader): if that candle closed back a
 OF_ENTRY_BREAK = 0   # rule 3b.9: order flow entry at B, the broken level (Dec 16, trader: Nov 23, Nov 30, Dec 16 trades; 12 weeks +40R -> +72R). 1 = at the break candle at once, 2 = a limit at its close
 CT_GUARD = 2   # rule 8.7: after a counter confirmation, nothing the other way until the decisional OB / low breaks
 REFINED_OF = 0   # trader Dec 16: a newer order flow formed after price pulled back into a forming one replaces it (1: any; 2: pullback past half the zone)
+PEND_OF = True   # rule 3.16 (trader, Nov 12): a setup under an unmitigated order flow of its side is held; that order flow is the entry
+PEND_OF_H = 24 * 3600 * 1000
 OF_C_OB = 0   # rule 3.15: an order flow whose C candle is an OB candle (body close past it within this many candles) is that OB
 CT_DEFER8 = True   # rule 8.6: while rule 8 (IDM taken, X, correction) is under way, it decides (Dec 11: 17:00, not 14:45)
 CT_AFTER_CHOCH = True   # rule 8.6 (Dec 15 evening): the bounce high X must come after the CHoCH
@@ -1178,7 +1181,51 @@ class Engine:
                     self.pendOF[d] = None
                 elif s.validNow:
                     events.append(Event(k.t, close_t, s.kind, "early ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
+        if PEND_OF:
+            events = self._pend_of(events, candles)
         return events
+
+    def _pend_of(self, events, candles):
+        """Rule 3.16 (trader, Nov 12 15m): a setup that triggers below (sell) / above (buy) an earlier order flow of the same
+        side that price has not come back to yet (ready in the last 24 hours, not stopped) is held: price is expected to go to
+        that order flow first (Nov 12: the OB under the 3,998.64 order flow failed). That order flow becomes the trade, entered
+        when price reaches it within 24 hours of its ready, before its stop."""
+        T = [k.t + self.tf_ms for k in candles]
+        def first(d, en, sl, t0, t1):
+            for j in range(bisect.bisect_right(T, t0), bisect.bisect_right(T, t1)):
+                k = candles[j]
+                if (k.h >= sl) if d == -1 else (k.l <= sl):
+                    return None, T[j]
+                if (k.h >= en) if d == -1 else (k.l <= en):
+                    return T[j], None
+            return None, None
+        ready = [x for x in events if x.what == "ready" and x.kind == "order flow"]
+        out, armed = [], set()
+        for x in events:
+            if x.what == "entry":
+                pend = None
+                for r in ready:
+                    if r.d != x.d or r.close_t >= x.close_t or x.close_t - r.close_t > PEND_OF_H or id(r) in armed:
+                        continue
+                    if abs(r.entry - x.entry) < 1e-6 or ((r.entry <= x.entry) if x.d == -1 else (r.entry >= x.entry)):
+                        continue
+                    if first(x.d, r.entry, r.sl, r.close_t, x.close_t) == (None, None):
+                        pend = r
+                if pend is not None:
+                    armed.add(id(pend))
+                    out.append(Event(x.t, x.close_t, x.kind, "held", x.d, x.entry, x.sl, x.tp, x.counter,
+                                     dict(x.why or {}, held_by=pend.entry)))
+                    tt, _ = first(x.d, pend.entry, pend.sl, x.close_t, pend.close_t + PEND_OF_H)
+                    if tt:
+                        out.append(Event(tt - self.tf_ms, tt, pend.kind, "entry", pend.d, pend.entry, pend.sl, pend.tp, pend.counter,
+                                         dict(pend.why or {}, pending=True)))
+                        self.taps.append((tt, pend.d, pend.kind, pend.entry, pend.sl, None))
+                    # the held setup was never traded: it is no zone (8.5 / 9.2)
+                    self.taps = [z for z in self.taps if not (z[0] == x.close_t and z[1] == x.d and abs(z[3] - x.entry) < 1e-6)]
+                    continue
+            out.append(x)
+        out.sort(key=lambda e: e.close_t)
+        return out
 
     def _target(self, d, entry):
         """Rulebook 9.3: a zone's target is the recent low (sell) / high (buy): the latest swing past the entry."""

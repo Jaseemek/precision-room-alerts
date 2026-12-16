@@ -579,6 +579,8 @@ def main():
             # early alerts (before the 15m break) only for counter-trend setups after a confirmed counter-trade
             if ev.what.startswith("early") and not ev.counter:
                 continue
+            if ev.what == "held":
+                continue   # rule 3.16: under an order flow price has not come back to; that one is the trade
             if ev.close_t > seen:
                 if ev.what == "watch":
                     # an OB with its BOS, announced before price mitigates it (trader, Dec 14)
