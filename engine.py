@@ -401,6 +401,7 @@ DEBUG_EXT = False
 TOOK_BEYOND = False   # rule 3.13 (Dec 16): a newer OB whose move went past the took-over OB's move replaces it
 SUB_ORDER = False   # rule 3.14b: use the 5m candles' order inside a 15m / 1H candle for the OB's BOS
 GUARD_TGT_LEN = 8   # rule 8.7b: candles each side of the counter's target high / low
+OF_WEAK = 0            # Nov 11: also need weak (no-strength) liquidity beyond B (1 any, 2 the nearest)
 OF_FVG_FILL = 0        # Nov 11 (trader): an order flow whose C filled the move's FVG is not rule 3.9 liquidity (trial)
 GUARD_EXT_FVG = True   # rule 8.7b (Dec 16, trader): filling the extreme OB's FVG (OB held) ends the counter guard
 OB_CORR_PULL = True   # rule 3.14 (Dec 16, trader): if that candle closed back against the move (made the extreme first, then pulled back), its pullback is the IDM (Dec 16 15m 07:15 sell OB 06:30)
@@ -735,11 +736,34 @@ class Engine:
         if ia is None or ic is None or ic <= ia + 2:
             return False
         ib = max(range(ia, ic), key=lambda j: HB[j])
-        for k in range(ia + 1, ib):
-            if k + 1 <= n and LB[k + 1] > HB[k - 1]:
-                if s.sl <= (HB[k - 1] if OF_FVG_FILL == 2 else LB[k + 1]):
-                    return True
-        return False
+        fvg = OF_FVG_FILL == 9 or any(k + 1 <= n and LB[k + 1] > HB[k - 1] and s.sl <= (HB[k - 1] if OF_FVG_FILL == 2 else LB[k + 1])
+                                      for k in range(ia + 1, ib))
+        if not fvg:
+            return False
+        if not OF_WEAK:
+            return True
+        # Nov 11 (trader): the liquidity beyond B is weak: lows (sell) / highs (buy) that never created a break of the
+        # previous high / low have no strength, so price is drawn to them. Swings: 3 candles. Untaken = price has not
+        # traded past them since. Weak = the move from the swing never went past the swing before it.
+        bh = HB[ib]
+        sw = [j for j in range(max(2, n - 400), ic) if HB[j] > HB[j - 1] and HB[j] >= HB[j + 1]]
+        lo = [j for j in range(max(2, n - 400), ic) if LB[j] < LB[j - 1] and LB[j] <= LB[j + 1]]
+        weak, strong = [], []
+        for j in sw:
+            if HB[j] <= bh or max(HB[j + 1:n + 1]) >= HB[j]:
+                continue
+            p = next((q for q in reversed(lo) if q < j), None)
+            if p is None:
+                continue
+            # strong only if it is the recent low that created the break of the high before it (rule 1.3): the last
+            # swing before that break. Earlier lows, or lows whose move never broke that high, are weak.
+            k = next((q for q in range(j + 1, n + 1) if LB[q] < LB[p]), None)
+            sw2 = [q for q in range(j, (k or j) ) if q >= 1 and q + 1 <= n and HB[q] > HB[q - 1] and HB[q] >= HB[q + 1]]
+            (strong if k is not None and sw2 and sw2[-1] == j else weak).append(j)
+        if OF_WEAK == 1:   # any untaken weak swing beyond B
+            return bool(weak)
+        near = min(weak + strong, key=lambda j: HB[j], default=None)   # OF_WEAK 2: the nearest untaken swing beyond B is weak
+        return near is not None and near in weak
 
     def _of_from_ob(self, d, s):
         """Rule 3.9, light form (Pine): the order flow's A candle is an OB candle (it took the previous candle's high (sell) /
