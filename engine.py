@@ -396,6 +396,7 @@ GUARD_OB_RAISE = False   # 8.7 (Dec 16, trader): the guard level is NOT raised t
 WALL_C_OB = False   # rule 3.15: an order flow whose C candle is an OB candle stands as that OB in rule 8.5
 WALL_READY = True   # rule 8.5: an OB stands as a wall from when its IDM is taken (Dec 11: the 21:30 OB, ready 16:30)
 WALL_SPENT = False   # rule 8.5: an order flow that reached its target no longer stands as a wall
+OB_CORR_PULL = True   # rule 3.14 (Dec 16, trader): if that candle closed back against the move (made the extreme first, then pulled back), its pullback is the IDM (Dec 16 15m 07:15 sell OB 06:30)
 OF_ENTRY_BREAK = 2   # rule 3b.9: order flow entry at the close of the candle that body-closes past B: 1 = at once, 2 = a limit order there once it closes (Dec 16, trader); 0 = at B
 CT_GUARD = 2   # rule 8.7: after a counter confirmation, nothing the other way until the decisional OB / low breaks
 OF_C_OB = 0   # rule 3.15: an order flow whose C candle is an OB candle (body close past it within this many candles) is that OB
@@ -533,7 +534,8 @@ class Engine:
             if c > s.moveHi and self.s.ob_strong and not s.strong:
                 # Dec 15: the OB's move never broke the previous high / low: a weak high / low, only liquidity
                 s.state = 0
-            elif c > s.moveHi and self.s.ob_corr_sep == 2 and s.corrBar == s.moveBar:
+            elif (c > s.moveHi and self.s.ob_corr_sep == 2 and s.corrBar == s.moveBar
+                  and not (OB_CORR_PULL and self._CB[d][s.corrBar] < self._OB[d][s.corrBar])):
                 # rule 3.14 (Dec 15): the 'correction' came from the candle that made the move's extreme: no real
                 # pullback, so no IDM yet. The move goes on; the OB waits for a real pullback.
                 s.state = 1
@@ -833,6 +835,7 @@ class Engine:
         self._HB = {1: H, -1: [-x for x in L]}
         self._LB = {1: L, -1: [-x for x in H]}
         self._CB = {1: [k.c for k in candles], -1: [-k.c for k in candles]}
+        self._OB = {1: [k.o for k in candles], -1: [-k.o for k in candles]}
         self.ctLocalSpans = []
         self.ctGuard = {}
         self.pendOF = {}
