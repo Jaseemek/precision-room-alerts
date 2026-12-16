@@ -37,6 +37,14 @@ CASES = [
          at="2026-12-16 03:30", ob="2026-12-02 03:30", zone=(3571.30, 3678.36), idm=3631.08, tol=3.0),
 ]
 
+# Structure: on this timeframe at this time, the structure's high / low, its IDM and whether that IDM was taken yet
+STRUCT = [
+    dict(name="4H Dec 9-10 high: one candle made the high and the low, so the IDM is the Dec 4 low (rule 1.11)", tf="4H",
+         at="2026-12-15 23:30", trend="bullish", ext=3852.46, idm=3631.08, confirmed=False, tol=3.0),
+    dict(name="4H Dec 16: that IDM (3,631) taken, the 3,852 high confirmed (rule 1.11)", tf="4H",
+         at="2026-12-16 23:30", trend="bullish", ext=3852.46, idm=3631.08, confirmed=True, tol=3.0),
+]
+
 
 def _ms(s):
     return int(datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=run.IST).timestamp() * 1000)
@@ -98,9 +106,27 @@ def check(case, c5, c1h):
     return ok, got
 
 
+def check_struct(case, c5, c1h):
+    tf, at = case["tf"], _ms(case["at"])
+    cs = [k for k in candles(tf, c5, c1h) if k.t + run.TIMEFRAMES[tf] * 60000 <= at]
+    e = Engine(run.TIMEFRAMES[tf] * 60000, Settings(**run.HTF_SETTINGS.get(tf, {})))
+    e.run(cs)
+    st = e.status()
+    got = f"{st['trend']}, extreme {st['ext']:,.2f}, IDM {st['rec']:,.2f}, {'confirmed' if st['confirmed'] else 'IDM not taken yet'}" \
+        if st.get("rec") is not None else f"{st['trend']}, extreme {st['ext']:,.2f}, no IDM"
+    ok = (st["trend"] == case["trend"] and abs(st["ext"] - case["ext"]) <= case["tol"] and st.get("rec") is not None
+          and abs(st["rec"] - case["idm"]) <= case["tol"] and bool(st["confirmed"]) == case["confirmed"])
+    want = f"{case['trend']}, extreme {case['ext']:,.2f}, IDM {case['idm']:,.2f}, {'confirmed' if case['confirmed'] else 'IDM not taken yet'}"
+    return ok, got, want
+
+
 def main():
     c5, c1h = load_prices("--refresh" in sys.argv)
     fails = 0
+    for case in STRUCT:
+        ok, got, want = check_struct(case, c5, c1h)
+        fails += 0 if ok else 1
+        print(f"{'PASS' if ok else 'FAIL':5s} {case['name']}\n      trader: {want}\n      bot:    {got}")
     for case in CASES:
         ok, got = check(case, c5, c1h)
         want = f"OB {_hm(_ms(case['ob']))}" + (f" {case['zone'][0]:,.2f}-{case['zone'][1]:,.2f}" if case["zone"] else "") \

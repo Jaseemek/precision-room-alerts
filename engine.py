@@ -248,7 +248,9 @@ class Structure:
             self.runOppP, self.runOppBar = h, i
         elif not self.confirmed:
             if h > self.extP:
-                if self._corr_ok(self.cLowBar, i):
+                # rule 1.11 (Dec 17, trader, 4H Dec 9-10): if the candle making the new high also trades below that
+                # correction low, one candle made the high and the low: that low is no IDM, the earlier one stays
+                if self._corr_ok(self.cLowBar, i) and not (ONE_CANDLE_IDM and l < self.cLowP):
                     self.recP, self.recBar, self.recSet = self.cLowP, self.cLowBar, True
                 self.extP, self.extBar = h, i
                 self.runOppP, self.runOppBar = l, i
@@ -313,7 +315,7 @@ class Structure:
             self.runOppP, self.runOppBar = l, i
         elif not self.confirmed:
             if l < self.extP:
-                if self._corr_ok(self.cHighBar, i):
+                if self._corr_ok(self.cHighBar, i) and not (ONE_CANDLE_IDM and h > self.cHighP):   # rule 1.11
                     self.recP, self.recBar, self.recSet = self.cHighP, self.cHighBar, True
                 self.extP, self.extBar = l, i
                 self.runOppP, self.runOppBar = h, i
@@ -399,6 +401,7 @@ WALL_C_OB = False   # rule 3.15: an order flow whose C candle is an OB candle st
 WALL_READY = True   # rule 8.5: an OB stands as a wall from when its IDM is taken (Dec 11: the 21:30 OB, ready 16:30)
 WALL_SPENT = False   # rule 8.5: an order flow that reached its target no longer stands as a wall
 DEBUG_EXT = False
+ONE_CANDLE_IDM = True   # rule 1.11 (Dec 17, trader): a correction low the new-high candle itself trades through is no IDM
 TOOK_BEYOND = False   # rule 3.13 (Dec 16): a newer OB whose move went past the took-over OB's move replaces it
 SUB_ORDER = False   # rule 3.14b: use the 5m candles' order inside a 15m / 1H candle for the OB's BOS
 GUARD_TGT_LEN = 8   # rule 8.7b: candles each side of the counter's target high / low
