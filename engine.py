@@ -404,6 +404,7 @@ GUARD_EXT_FVG = True   # rule 8.7b (Dec 16, trader): filling the extreme OB's FV
 OB_CORR_PULL = True   # rule 3.14 (Dec 16, trader): if that candle closed back against the move (made the extreme first, then pulled back), its pullback is the IDM (Dec 16 15m 07:15 sell OB 06:30)
 OF_ENTRY_BREAK = 0   # rule 3b.9: order flow entry at B, the broken level (Dec 16, trader: Nov 23, Nov 30, Dec 16 trades; 12 weeks +40R -> +72R). 1 = at the break candle at once, 2 = a limit at its close
 CT_GUARD = 2   # rule 8.7: after a counter confirmation, nothing the other way until the decisional OB / low breaks
+REFINED_OF = 0   # trader Dec 16: a newer order flow formed after price pulled back into a forming one replaces it (1: any; 2: pullback past half the zone)
 OF_C_OB = 0   # rule 3.15: an order flow whose C candle is an OB candle (body close past it within this many candles) is that OB
 CT_DEFER8 = True   # rule 8.6: while rule 8 (IDM taken, X, correction) is under way, it decides (Dec 11: 17:00, not 14:45)
 CT_AFTER_CHOCH = True   # rule 8.6 (Dec 15 evening): the bounce high X must come after the CHoCH
@@ -752,7 +753,8 @@ class Engine:
         """Void the nearest setup of direction d that is valid now (state 4), or the next one to become valid."""
         # only liquidity from before the setup started counts (an order flow's own B is not outside liquidity)
         sb = self.sweptHBar if d == 1 else self.sweptLBar
-        sts = [s for s in self._allOB(d) + [self.ofBuy if d == 1 else self.ofSell] if s.state == 4 and sb < s.startBar]
+        sts = [s for s in self._allOB(d) + [self.ofBuy if d == 1 else self.ofSell] if s.state == 4 and sb < s.startBar
+               and not (REFINED_OF and getattr(s, "_refined", False))]   # a refined order flow is the entry, not liquidity
         if not sts:
             return False
         s = max(sts, key=lambda x: x.entry)   # buy space: the highest entry is the nearest to price
@@ -856,7 +858,12 @@ class Engine:
         # the pullback. Rule 3b.1: a forming one (state 1) is kept; after the main one is broken (state 4) the new one takes over.
         # Dec 11: a forming one whose B was only swept by wicks is replaced by a newer A -> B with its B past the old B
         # (the present order flow); newer ones with B below the old B are internal and ignored.
-        if g.reg and (s.state in (0, 4) or (s.state == 1 and g.rB > s.top)):
+        # Refined order flow (trader, Dec 16, Nov 19 15m): once price has pulled back into the forming order flow (its C),
+        # a newer A -> B made after that pullback, inside it, is the entry and the bigger one is dropped.
+        refined = (REFINED_OF and s.state == 1 and s.corrBar is not None and g.rBBar is not None and g.rBBar > s.corrBar
+                   and g.rA > s.corrLow and (REFINED_OF == 1 or (s.top - s.corrLow) >= 0.5 * (s.top - s.bot)))
+        if g.reg and (s.state in (0, 4) or (s.state == 1 and g.rB > s.top) or refined):
+            s._refined = bool(refined)
             s.state = 1
             s.top, s.bot = g.rB, g.rA
             s.brk = g.rB
