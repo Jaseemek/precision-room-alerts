@@ -397,6 +397,8 @@ WALL_C_OB = False   # rule 3.15: an order flow whose C candle is an OB candle st
 WALL_READY = True   # rule 8.5: an OB stands as a wall from when its IDM is taken (Dec 11: the 21:30 OB, ready 16:30)
 WALL_SPENT = False   # rule 8.5: an order flow that reached its target no longer stands as a wall
 DEBUG_EXT = False
+TOOK_BEYOND = False   # rule 3.13 (Dec 16): a newer OB whose move went past the took-over OB's move replaces it
+SUB_ORDER = False   # rule 3.14b: use the 5m candles' order inside a 15m / 1H candle for the OB's BOS
 GUARD_TGT_LEN = 8   # rule 8.7b: candles each side of the counter's target high / low
 GUARD_EXT_FVG = True   # rule 8.7b (Dec 16, trader): filling the extreme OB's FVG (OB held) ends the counter guard
 OB_CORR_PULL = True   # rule 3.14 (Dec 16, trader): if that candle closed back against the move (made the extreme first, then pulled back), its pullback is the IDM (Dec 16 15m 07:15 sell OB 06:30)
@@ -515,8 +517,29 @@ class Engine:
             s.earlyEntryNow = True
         s.state = 0
 
+    def _ob_bos(self, s, d, i, h, trendOk):
+        rr = self.s.rr
+        s.bosLvl, s.bosBar = s.moveHi, s.moveBar
+        s.recLow, s.recBar = s.corrLow, s.corrBar
+        s.moveHi, s.moveBar = h, i
+        s.state = 3
+        s._bosNow = True
+        if trendOk:
+            # the plan if the IDM is taken (same as at state 4), sent ahead of time
+            inside = s.bot < s.recLow < s.top
+            s.entry = s.recLow if inside else s.top
+            s.sl = s.bot
+            s.counter = self.st.trend != d
+            s.tp = s.entry + (self.s.ct_rr if s.counter else rr) * (s.entry - s.sl)
+            s.info = {"zone_hi": d * s.top if d == 1 else d * s.bot, "zone_lo": d * s.bot if d == 1 else d * s.top,
+                      "ob_t": s.startTime, "bos": d * s.bosLvl, "idm": d * s.recLow, "idm_inside": inside,
+                      "ct_x": self.st.ctX, "ext": self.st.extP}
+            self._check_htf(s, d)
+            s.watchNow = True
+
     def _step_ob(self, s, d, i, t, h, l, c, h1, l1, c1, l2, trendOk):
         s.validNow = s.entryNow = s.earlyEntryNow = s.watchNow = False
+        s._bosNow = False
         if s.state >= 1 and s.strongLvl is not None and c > s.strongLvl:
             s.strong = True
         rr = self.s.rr
@@ -524,6 +547,14 @@ class Engine:
             s.state = 0
         elif s.state >= 1 and i - s.startBar > self.s.max_bars:
             s.state = 0
+        elif s.state == 1 and (SUB_ORDER and h > s.moveHi and c > s.moveHi and self.s.ob_corr_sep == 2
+                                and self._corrFirst(d, i) and l < self._obRef.get(d, l1)
+                                and not (self.s.ob_strong and not s.strong)):
+            # rule 3.14b (Dec 16, trader; bot feed): inside this candle price first pulled back past the last candle
+            # (the correction), then broke and body-closed past the move's extreme: the BOS, its IDM that pullback
+            # (seen on the 5m candles; Twelve Data Dec 16 15m 07:30: high 3,692.20 first, close 3,671.28 below 3,677.82)
+            s.corrLow, s.corrBar = l, i
+            self._ob_bos(s, d, i, h, trendOk)
         elif s.state == 1:
             newExt = h > s.moveHi
             if newExt:
@@ -548,28 +579,15 @@ class Engine:
                 s.state = 1
                 s.moveHi, s.moveBar = h, i
             elif c > s.moveHi:
-                s.bosLvl, s.bosBar = s.moveHi, s.moveBar
-                s.recLow, s.recBar = s.corrLow, s.corrBar
-                s.moveHi, s.moveBar = h, i
-                s.state = 3
-                if trendOk:
-                    # the plan if the IDM is taken (same as at state 4), sent ahead of time
-                    inside = s.bot < s.recLow < s.top
-                    s.entry = s.recLow if inside else s.top
-                    s.sl = s.bot
-                    s.counter = self.st.trend != d
-                    s.tp = s.entry + (self.s.ct_rr if s.counter else rr) * (s.entry - s.sl)
-                    s.info = {"zone_hi": d * s.top if d == 1 else d * s.bot, "zone_lo": d * s.bot if d == 1 else d * s.top,
-                              "ob_t": s.startTime, "bos": d * s.bosLvl, "idm": d * s.recLow, "idm_inside": inside,
-                              "ct_x": self.st.ctX, "ext": self.st.extP}
-                    self._check_htf(s, d)
-                    s.watchNow = True
+                self._ob_bos(s, d, i, h, trendOk)
             else:
                 if h > s.moveHi:
                     s.moveHi, s.moveBar = h, i   # rule 3.5: a wick above is a sweep, the BOS needs a body past it
                 if l < s.corrLow:
                     s.corrLow, s.corrBar = l, i
         elif s.state == 3:
+            pass
+        if s.state == 3 and not s._bosNow:
             if h > s.moveHi:
                 s.moveHi, s.moveBar = h, i
             if l < s.recLow:
@@ -797,6 +815,14 @@ class Engine:
             run_max = max(run_max, HB[j])
         return best
 
+    def _corrFirst(self, d, i):
+        """From the 5m candles: did this candle's pullback (high for a sell move, low for a buy move) come before its
+        extreme? None of the 5m data -> False."""
+        hf = self._HF[i] if i < len(self._HF) else None
+        if hf is None:
+            return False
+        return hf if d == -1 else not hf
+
     def _guardEnd(self, g, t):
         self.ctGuard.pop(g, None)
         for sp in reversed(self.guardSpans):
@@ -855,6 +881,7 @@ class Engine:
         self._LB = {1: L, -1: [-x for x in H]}
         self._CB = {1: [k.c for k in candles], -1: [-k.c for k in candles]}
         self._OB = {1: [k.o for k in candles], -1: [-k.o for k in candles]}
+        self._HF = [getattr(k, "hf", None) for k in candles]   # rule 3.14b: high made before low inside the candle (from 5m)
         self.ctLocalSpans = []
         self.ctGuard = {}
         self.pendOF = {}
@@ -1039,17 +1066,26 @@ class Engine:
                     if m.state == 0:
                         m._took = False
                     stale = m.moveHi is not None and m.top is not None and m.moveHi - m.top >= self.s.stale_r * (m.top - m.bot)
-                    if (self.s.ob_shadow_take and 1 <= m.state <= 3 and not (self.s.ob_shadow_take >= 3 and getattr(m, "_took", False))
+                    took = self.s.ob_shadow_take >= 3 and getattr(m, "_took", False)
+                    if (self.s.ob_shadow_take and 1 <= m.state <= 3 and (not took or TOOK_BEYOND)
                             and (self.s.ob_shadow_take < 4 or stale or (CT_LOCAL_EX and self.st.ctLocal and self.st._ctLocalDir == d)) and (self.s.ob_shadow_take != 5 or self.tf_ms <= 15 * 60000)):
                         # Dec 15: a newer strong OB nearer to price that made its BOS replaces the one still waiting
                         # (Dec 14 15m: the 08:00 sell OB took over from the 05:45 one, whose IDM was never taken)
-                        cand = [x for x in self.shadow[d] if x.state == 3 and x.startBar > m.startBar and x.bot >= m.top
+                        beyond = lambda x: (TOOK_BEYOND and x.bosLvl is not None
+                                            and x.bosLvl > max(self._HB[d][m.startBar:x.startBar + 1]))
+                        madeIdm = lambda x: TOOK_BEYOND and m.recLow is not None and abs(x.bot - m.recLow) < 1e-9 and beyond(x)
+                        cand = [x for x in self.shadow[d] if x.state == 3 and x.startBar > m.startBar and (x.bot >= m.top or madeIdm(x))
                                 and (x.strong or not self.s.ob_strong) and x.recLow is not None]
+                        if took:
+                            # rule 3.1 / 3.13 (Dec 16, trader): an OB that took over keeps priority over internal OBs, but
+                            # not over a newer OB whose own move went past its move's low (sell) / high (buy) before the
+                            # newer OB's BOS: that one is a real OB (Dec 16 15m 06:30 sell OB past the 03:00 one's 3,686)
+                            cand = [x for x in cand if beyond(x)]
                         if self.s.ob_shadow_take >= 2:
                             # the outermost: an OB inside another candidate's move is internal to it
                             cand = [x for x in cand if not any(y is not x and y.startBar < x.startBar for y in cand)]
                         for x in (cand if self.s.ob_shadow_take >= 2 else reversed(cand)):
-                            if (x.state == 3 and x.startBar > m.startBar and x.bot >= m.top
+                            if (x.state == 3 and x.startBar > m.startBar and (x.bot >= m.top or madeIdm(x))
                                     and (x.strong or not self.s.ob_strong) and x.recLow is not None):
                                 if GUARD_EXT_FVG and m.startBar is not None:
                                     HBd, LBd, lvx = self._HB[d], self._LB[d], None

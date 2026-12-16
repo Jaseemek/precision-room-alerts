@@ -121,8 +121,15 @@ def aggregate(c5, minutes):
             if cur is not None:
                 out.append(cur)
             cur = Candle(start, k.o, k.h, k.l, k.c)
+            cur.ht = cur.lt = k.t
+            cur.hf = k.c < k.o   # rule 3.14b: high made before low (both in one 5m candle: a down candle)
         else:
+            if k.h > cur.h:
+                cur.ht = k.t
+            if k.l < cur.l:
+                cur.lt = k.t
             cur.h, cur.l, cur.c = max(cur.h, k.h), min(cur.l, k.l), k.c
+            cur.hf = cur.ht < cur.lt if cur.ht != cur.lt else (k.c < k.o if cur.ht == k.t else cur.hf)
     if cur is not None and c5 and c5[-1].t + 300000 >= cur.t + ms:
         out.append(cur)   # the last one only if its final 5m candle has closed
     return out
