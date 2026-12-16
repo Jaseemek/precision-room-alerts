@@ -41,7 +41,7 @@ async function mentor(text, data, user, env) {
 
 function parse(text) {
   const t = text.toLowerCase().trim();
-  const pats = [["4H", /\b4\s?h|four hour|\b240\b/], ["1H", /\b1\s?h|(?<!4 )(?<!four )\bhour|\b60\b/], ["15m", /\b15/], ["5m", /(?<!1)\b5\s?m|(?<!\d)5\s?min|five/]];
+  const pats = [["1D", /\bdaily|\b1\s?d\b|\bd1\b|\bday\b/], ["4H", /\b4\s?h|four hour|\b240\b/], ["1H", /\b1\s?h|(?<!4 )(?<!four )\bhour|\b60\b/], ["15m", /\b15/], ["5m", /(?<!1)\b5\s?m|(?<!\d)5\s?min|five/]];
   const tfs = pats.filter(([, p]) => p.test(t)).map(([tf]) => tf);
   const side = /\b(buy|long|bull)/.test(t) ? "buy" : /\b(sell|short|bear)/.test(t) ? "sell" : "any";
   let intent;
@@ -108,7 +108,7 @@ function moveText(c, price) {
 
 function pick(cards, text) {
   const t = text.toLowerCase();
-  const pats = [["4H", /\b4\s?h|four hour/], ["1H", /\b1\s?h|(?<!4 )\bhour/], ["15m", /\b15/], ["5m", /(?<!1)\b5\s?m|five/]];
+  const pats = [["1D", /\bdaily|\b1\s?d\b|\bd1\b/], ["4H", /\b4\s?h|four hour/], ["1H", /\b1\s?h|(?<!4 )\bhour/], ["15m", /\b15/], ["5m", /(?<!1)\b5\s?m|five/]];
   const tf = (pats.find(([, p]) => p.test(t)) || [])[0];
   const side = /\b(buy|long)/.test(t) ? 1 : /\b(sell|short)/.test(t) ? -1 : 0;
   return Object.entries(cards).map(([id, c]) => ({ id, ...c }))
