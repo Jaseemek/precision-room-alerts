@@ -401,6 +401,7 @@ DEBUG_EXT = False
 TOOK_BEYOND = False   # rule 3.13 (Dec 16): a newer OB whose move went past the took-over OB's move replaces it
 SUB_ORDER = False   # rule 3.14b: use the 5m candles' order inside a 15m / 1H candle for the OB's BOS
 GUARD_TGT_LEN = 8   # rule 8.7b: candles each side of the counter's target high / low
+OF_FVG_FILL = 0        # Nov 11 (trader): an order flow whose C filled the move's FVG is not rule 3.9 liquidity (trial)
 GUARD_EXT_FVG = True   # rule 8.7b (Dec 16, trader): filling the extreme OB's FVG (OB held) ends the counter guard
 OB_CORR_PULL = True   # rule 3.14 (Dec 16, trader): if that candle closed back against the move (made the extreme first, then pulled back), its pullback is the IDM (Dec 16 15m 07:15 sell OB 06:30)
 OF_ENTRY_BREAK = 0   # rule 3b.9: order flow entry at B, the broken level (Dec 16, trader: Nov 23, Nov 30, Dec 16 trades; 12 weeks +40R -> +72R). 1 = at the break candle at once, 2 = a limit at its close
@@ -723,6 +724,23 @@ class Engine:
             return True   # the high right before the OB candle (a swing whose right side is the OB candle itself)
         return any(LB[j] < LB[j - 1] and LB[j] <= LB[j + 1] and x.bot < LB[j] for j in range(max(1, j0 - 47), j0 - 1))
 
+    def _c_fills_fvg(self, d, s):
+        """Nov 11 (trader): the order flow's C high (sell) / low (buy) was made by the raise that filled an FVG the A -> B
+        move left: the IDM it sits on was only formed by the FVG fill, so price can leave from there for the lows below.
+        OF_FVG_FILL 1: C reached into the gap; 2: C filled it completely."""
+        LB, HB = self._LB[d], self._HB[d]
+        n = self._i
+        ia = next((j for j in range(n, max(0, n - 300), -1) if LB[j] == s.bot), None)
+        ic = next((j for j in range(n, max(0, n - 300), -1) if abs(LB[j] - s.sl) < 1e-6), None)
+        if ia is None or ic is None or ic <= ia + 2:
+            return False
+        ib = max(range(ia, ic), key=lambda j: HB[j])
+        for k in range(ia + 1, ib):
+            if k + 1 <= n and LB[k + 1] > HB[k - 1]:
+                if s.sl <= (HB[k - 1] if OF_FVG_FILL == 2 else LB[k + 1]):
+                    return True
+        return False
+
     def _of_from_ob(self, d, s):
         """Rule 3.9, light form (Pine): the order flow's A candle is an OB candle (it took the previous candle's high (sell) /
         low (buy), closed back, and a body closed past it within 3 candles) that also swept a swing of the 48 candles before it."""
@@ -901,6 +919,7 @@ class Engine:
         self.readyOB = []
         self.guardSpans = []     # rule 8.7: [from, to, g, ctX, close, level]   # rule 8.6b: [from, to, dir] while a local counter-trade confirmation stands
         for i, k in enumerate(candles):
+            self._i = i
             close_t = k.t + self.tf_ms
             st = self.st
             st.step(i, k.h, k.l, k.c)
@@ -1132,6 +1151,8 @@ class Engine:
                         s.validNow = s.entryNow = s.earlyEntryNow = False
                         continue
                     ctl = CT_LOCAL_EX and self.st.ctLocal and self.st._ctLocalDir == d   # rule 8.6d: not liquidity after a counter confirmation
+                    if live and not ctl and s.sl is not None and OF_FVG_FILL and self._c_fills_fvg(d, s):
+                        continue   # Nov 11 (trader): C is the raise that filled the move's FVG, not liquidity
                     if live and not ctl and s.sl is not None and self.s.of_ob_idm != 5 and any(abs(s.sl - v) < 1e-6 and (self.s.of_ob_idm == 1 or (self.s.of_ob_idm == 2 and bo <= v <= tp)
                                                                      or (self.s.of_ob_idm >= 3 and abs(s.bot - bo) < 1e-6)) for v, bo, tp in self.obIdm[d]):
                         s.state = 0
