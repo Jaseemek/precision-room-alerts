@@ -1084,8 +1084,10 @@ class Engine:
                             and (self.s.ob_shadow_take < 4 or stale or (CT_LOCAL_EX and self.st.ctLocal and self.st._ctLocalDir == d)) and (self.s.ob_shadow_take != 5 or self.tf_ms <= 15 * 60000)):
                         # Dec 15: a newer strong OB nearer to price that made its BOS replaces the one still waiting
                         # (Dec 14 15m: the 08:00 sell OB took over from the 05:45 one, whose IDM was never taken)
-                        beyond = lambda x: (TOOK_BEYOND and x.bosLvl is not None
-                                            and x.bosLvl > max(self._HB[d][m.startBar:x.startBar + 1]))
+                        # TOOK_BEYOND 2: the newer OB's move counts at any time, also after its BOS (Dec 16 15m 10:45 sell OB:
+                        # BOS 13:30, past the 03:00 OB's move low 3,668 at 14:00)
+                        beyond = lambda x: (TOOK_BEYOND and (x.moveHi if TOOK_BEYOND == 2 else x.bosLvl) is not None
+                                            and (x.moveHi if TOOK_BEYOND == 2 else x.bosLvl) > max(self._HB[d][m.startBar:x.startBar + 1]))
                         madeIdm = lambda x: TOOK_BEYOND and m.recLow is not None and abs(x.bot - m.recLow) < 1e-9 and beyond(x)
                         cand = [x for x in self.shadow[d] if x.state == 3 and x.startBar > m.startBar and (x.bot >= m.top or madeIdm(x))
                                 and (x.strong or not self.s.ob_strong) and x.recLow is not None]
