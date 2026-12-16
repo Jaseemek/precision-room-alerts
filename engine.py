@@ -1199,7 +1199,7 @@ class Engine:
 
 
 # ───────────── Context: the bias, as a trader reads it top-down (rulebook 9) ─────────────
-CTX_TFS = {"5m": 1, "15m": 2, "1H": 3, "4H": 4}   # zones on these timeframes count as "where price is coming from"
+CTX_TFS = {"5m": 1, "15m": 2, "1H": 3, "4H": 4, "1D": 5}   # zones on these timeframes count as "where price is coming from"
 SETUP_TFS = ("5m", "15m", "1H")                    # setups the context filter applies to
 TREND_TF = "4H"                                    # 9.1: the 4H structure (shown in the context line)
 # Switched off after the replay on clean data (Dec 14 2026, weekend filler candles removed): the trend, origin and

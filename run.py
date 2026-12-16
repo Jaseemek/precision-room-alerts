@@ -23,7 +23,7 @@ from cards import Cards, tg
 
 SYMBOL = "XAUUSD"
 # timeframe -> minutes. Every timeframe is built from the same 5m candles, so one data request per run is enough.
-TIMEFRAMES = {"15m": 15, "5m": 5, "1H": 60, "4H": 240}
+TIMEFRAMES = {"15m": 15, "5m": 5, "1H": 60, "4H": 240, "1D": 1440}
 HTF_FOR = {"5m": "15m"}          # rulebook 3.4: 5m setups need a 15m break first
 IST = timezone(timedelta(hours=5, minutes=30))
 API = "https://api.twelvedata.com/time_series"
@@ -120,10 +120,10 @@ def market_open(t):
     return not (wd == 5 or (wd == 4 and h >= 17) or (wd == 6 and h < 17))
 
 
-def aggregate_4h(c1):
+def aggregate_4h(c1, hours=4):
     """4H candles from 1H ones, aligned like OANDA on TradingView: the day starts 17:00 New York,
     so 4H candles open at 22, 02, 06 ... UTC in winter (21, 01, 05 ... in US summer). Only finished candles."""
-    ms, out, cur = 4 * 3600000, [], None
+    ms, out, cur = hours * 3600000, [], None
     for k in c1:
         dt = datetime.fromtimestamp(k.t / 1000, timezone.utc)
         off = int(dt.astimezone(NY).utcoffset().total_seconds() // 3600) if NY else -5
@@ -138,6 +138,12 @@ def aggregate_4h(c1):
     if cur is not None and c1 and c1[-1].t + 3600000 >= cur.t + ms:
         out.append(cur)
     return out
+
+
+def candles_1d(state):
+    """Daily candles from the same cached 1H history as 4H (the day starts 17:00 New York, like OANDA on TradingView)."""
+    candles_4h(state)
+    return aggregate_4h([Candle(*x) for x in state.get("c1h") or [] if market_open(x[0])], 24)
 
 
 def candles_4h(state):
@@ -190,7 +196,7 @@ def hhmm(ms):
     return datetime.fromtimestamp(ms / 1000, IST).strftime("%H:%M")
 
 
-TF_ORDER = ("4H", "1H", "15m", "5m")
+TF_ORDER = ("1D", "4H", "1H", "15m", "5m")
 
 
 # ───────────── Why a setup is valid, in the rulebook's words ─────────────
@@ -277,7 +283,7 @@ def build_view(engines, price, close_t, ctx=None):
 
 def parse(text):
     t = text.lower().strip()
-    pats = (("4H", r"\b4\s?h|four hour|\b240\b"), ("1H", r"\b1\s?h|(?<!4 )(?<!four )\bhour|\b60\b"), ("15m", r"\b15"), ("5m", r"(?<!1)\b5\s?m|(?<!\d)5\s?min|five"))
+    pats = (("1D", r"\bdaily|\b1\s?d\b|\bd1\b|\bday\b"), ("4H", r"\b4\s?h|four hour|\b240\b"), ("1H", r"\b1\s?h|(?<!4 )(?<!four )\bhour|\b60\b"), ("15m", r"\b15"), ("5m", r"(?<!1)\b5\s?m|(?<!\d)5\s?min|five"))
     tfs = [tf for tf, p in pats if re.search(p, t)]
     side = "buy" if re.search(r"\b(buy|long|bull)", t) else "sell" if re.search(r"\b(sell|short|bear)", t) else "any"
     if re.fullmatch(r"\W*(thanks?( you)?|thx|ok(ay)?|great|nice|cool|got it)\W*", t):
@@ -397,7 +403,7 @@ def answer(intent, tf, side, view):
     if intent == "price":
         return price
     if intent == "about":
-        return ("Yes. I stay quiet and only message you when there's a trade setup. I check 4H, 1H, 15m and 5m silently at every 5m close, and I message only for:\n"
+        return ("Yes. I stay quiet and only message you when there's a trade setup. I check Daily, 4H, 1H, 15m and 5m silently at every 5m close, and I message only for:\n"
                 "• 🟢/🔴 a setup that is ready (every rule met) and when price reaches its entry\n"
                 "• 🔄 a counter-trade confirmation\n"
                 "• ⚡ early counter-trend setups (before the 15m break)\n"
@@ -544,11 +550,11 @@ def main():
     runs = []
     for tf in sorted(TIMEFRAMES, key=lambda x: -TIMEFRAMES[x]):
         minutes = TIMEFRAMES[tf]
-        if tf == "4H":
+        if tf in ("4H", "1D"):
             try:
-                candles = candles_4h(state)
-            except Exception as e:   # the 4H feed must never stop the other alerts
-                print("4H skipped:", e)
+                candles = candles_4h(state) if tf == "4H" else candles_1d(state)
+            except Exception as e:   # the 4H / daily feed must never stop the other alerts
+                print(tf, "skipped:", e)
                 continue
         else:
             candles = aggregate(c5, minutes)
