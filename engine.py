@@ -396,6 +396,9 @@ GUARD_OB_RAISE = False   # 8.7 (Dec 16, trader): the guard level is NOT raised t
 WALL_C_OB = False   # rule 3.15: an order flow whose C candle is an OB candle stands as that OB in rule 8.5
 WALL_READY = True   # rule 8.5: an OB stands as a wall from when its IDM is taken (Dec 11: the 21:30 OB, ready 16:30)
 WALL_SPENT = False   # rule 8.5: an order flow that reached its target no longer stands as a wall
+DEBUG_EXT = False
+GUARD_TGT_LEN = 8   # rule 8.7b: candles each side of the counter's target high / low
+GUARD_EXT_FVG = True   # rule 8.7b (Dec 16, trader): filling the extreme OB's FVG (OB held) ends the counter guard
 OB_CORR_PULL = True   # rule 3.14 (Dec 16, trader): if that candle closed back against the move (made the extreme first, then pulled back), its pullback is the IDM (Dec 16 15m 07:15 sell OB 06:30)
 OF_ENTRY_BREAK = 2   # rule 3b.9: order flow entry at the close of the candle that body-closes past B: 1 = at once, 2 = a limit order there once it closes (Dec 16, trader); 0 = at B
 CT_GUARD = 2   # rule 8.7: after a counter confirmation, nothing the other way until the decisional OB / low breaks
@@ -408,6 +411,10 @@ CT_LOCAL_EX = 1  # rule 8.6d: after a higher-low counter confirmation, its OF is
 OB_LATE = 2      # rule 3.0d: after a higher-low counter confirmation, a late OB keeps its earlier move and pullback
 OB_WAIT_CT = 8   # rule 3.0d: candles an OB may wait for its body close after a higher-low counter confirmation
 OB_WAIT = 3   # rule 3.0c: candles after the OB candle allowed for the body close past it
+
+
+def lv_since(G, g):
+    return G[g][1] if g in G else -1
 
 
 @dataclass
@@ -778,6 +785,18 @@ class Engine:
             return None
         return HB[j]
 
+    def _nextSwing(self, g, i, c, n=GUARD_TGT_LEN, back=400):
+        """Rule 8.7b: the counter's target, the nearest untaken swing high (buy space) above c: a high with n candles
+        lower each side, not traded past since."""
+        HB = self._HB[g]
+        best, run_max = None, float("-inf")
+        for j in range(i - 1, max(n, i - back) - 1, -1):
+            if j + n <= i and HB[j] > c and HB[j] > run_max and HB[j] == max(HB[j - n:j + n + 1]):
+                if best is None or HB[j] < best:
+                    best = HB[j]
+            run_max = max(run_max, HB[j])
+        return best
+
     def _guardEnd(self, g, t):
         self.ctGuard.pop(g, None)
         for sp in reversed(self.guardSpans):
@@ -839,6 +858,8 @@ class Engine:
         self.ctLocalSpans = []
         self.ctGuard = {}
         self.pendOF = {}
+        self.extOB = {}
+        self.guardTgt = {}          # rule 8.7b: d -> [extreme OB stop side (buy space), FVG fill level (buy space), since]
         self.readyOB = []
         self.guardSpans = []     # rule 8.7: [from, to, g, ctX, close, level]   # rule 8.6b: [from, to, dir] while a local counter-trade confirmation stands
         for i, k in enumerate(candles):
@@ -900,6 +921,7 @@ class Engine:
                     self._guardEnd(gg, close_t)
                 if lv is not None:
                     G[g] = [lv, i]
+                    self.guardTgt[g] = [self._nextSwing(g, i, self._CB[g][i]), False]
                     if GUARD_LOCAL == 0 or (st.ctLocal and st._ctLocalDir == g):
                         self.guardSpans.append([close_t, None, g, st.ctX, k.c, lv])
             for g in list(G):
@@ -912,6 +934,22 @@ class Engine:
                     self.guardSpans[-1][5] = lv
                 if self._LB[g][i] < lv:   # Dec 16 (trader): a body or a wick past that low ends it
                     self._guardEnd(g, close_t)
+                    continue
+                # rule 8.7b (Dec 16, trader): price filled the FVG of the extreme OB on the other side (the stale OB a
+                # newer one took over from) while that OB held: the other side is in control again, the counter is over
+                # (only once the counter took its target: the next high (buy) / low (sell) when it was confirmed; the
+                # zones before that are its liquidity and fail, Dec 15: the 19:15 sell zone)
+                if GUARD_EXT_FVG:
+                    lb = self._LB[-g][i]
+                    tg = self.guardTgt.get(g)
+                    if tg and not tg[1] and (tg[0] is None or self._HB[g][i] > tg[0]):
+                        tg[1] = True
+                    lst = [ex for ex in self.extOB.get(-g, []) if lb >= ex[0]]
+                    self.extOB[-g] = lst
+                    if tg and tg[1] and any(lb <= ex[1] for ex in lst):
+                        if DEBUG_EXT: print('ext release', g, i)
+                        self._guardEnd(g, close_t)
+                        self.extOB[-g] = [ex for ex in lst if lb > ex[1]]
             # rule 8.6: a higher-low counter confirmation keeps counter setups allowed until it ends (Dec 15)
             buyOk = (not self.s.with_trend_only) or st.trend == 1 or (ct and (st.ctDir == 1 or (st.ctLocal and st._ctLocalDir == 1)))
             sellOk = (not self.s.with_trend_only) or st.trend == -1 or (ct and (st.ctDir == -1 or (st.ctLocal and st._ctLocalDir == -1)))
@@ -1013,6 +1051,14 @@ class Engine:
                         for x in (cand if self.s.ob_shadow_take >= 2 else reversed(cand)):
                             if (x.state == 3 and x.startBar > m.startBar and x.bot >= m.top
                                     and (x.strong or not self.s.ob_strong) and x.recLow is not None):
+                                if GUARD_EXT_FVG and m.startBar is not None:
+                                    HBd, LBd, lvx = self._HB[d], self._LB[d], None
+                                    for kk in range(m.startBar + 2, min(x.startBar, i) + 1):
+                                        if HBd[kk - 2] < LBd[kk] and HBd[kk - 2] < x.bot and (lvx is None or HBd[kk - 2] > lvx):
+                                            lvx = HBd[kk - 2]
+                                    if lvx is not None:
+                                        self.extOB[d] = (self.extOB.get(d, []) + [[m.bot, lvx, i]])[-6:]
+                                        if DEBUG_EXT: print('ext set', d, i, m.startBar, x.startBar, -m.bot if d < 0 else m.bot, -lvx if d < 0 else lvx)
                                 m.__dict__.update(__import__('copy').deepcopy(x.__dict__))
                                 m._took = True
                                 self.shadow[d].remove(x)
