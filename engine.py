@@ -1173,14 +1173,14 @@ class Engine:
                     events.append(Event(k.t, close_t, s.kind, "early entry", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 elif s.validNow and s.htfOk:
                     events.append(Event(k.t, close_t, s.kind, "ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
+                elif s.validNow:
+                    events.append(Event(k.t, close_t, s.kind, "early ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
             # a held order flow ends like a setup waiting for B would: past max_bars, or replaced by a new A -> B on that
             # side (Dec 15: the Dec 14 20:15 sell order flow, replaced on its own break candle). After the price-at-B check.
             for d, g, of in ((1, self.legBuy, self.ofBuy), (-1, self.legSell, self.ofSell)):
                 pf = self.pendOF.get(d)
                 if pf and (g.reg or i - pf[3] > self.s.max_bars):
                     self.pendOF[d] = None
-                elif s.validNow:
-                    events.append(Event(k.t, close_t, s.kind, "early ready", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
         if PEND_OF:
             events = self._pend_of(events, candles)
         return events
