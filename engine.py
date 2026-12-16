@@ -402,7 +402,7 @@ SUB_ORDER = False   # rule 3.14b: use the 5m candles' order inside a 15m / 1H ca
 GUARD_TGT_LEN = 8   # rule 8.7b: candles each side of the counter's target high / low
 GUARD_EXT_FVG = True   # rule 8.7b (Dec 16, trader): filling the extreme OB's FVG (OB held) ends the counter guard
 OB_CORR_PULL = True   # rule 3.14 (Dec 16, trader): if that candle closed back against the move (made the extreme first, then pulled back), its pullback is the IDM (Dec 16 15m 07:15 sell OB 06:30)
-OF_ENTRY_BREAK = 2   # rule 3b.9: order flow entry at the close of the candle that body-closes past B: 1 = at once, 2 = a limit order there once it closes (Dec 16, trader); 0 = at B
+OF_ENTRY_BREAK = 0   # rule 3b.9: order flow entry at B, the broken level (Dec 16, trader: Nov 23, Nov 30, Dec 16 trades; 12 weeks +40R -> +72R). 1 = at the break candle at once, 2 = a limit at its close
 CT_GUARD = 2   # rule 8.7: after a counter confirmation, nothing the other way until the decisional OB / low breaks
 OF_C_OB = 0   # rule 3.15: an order flow whose C candle is an OB candle (body close past it within this many candles) is that OB
 CT_DEFER8 = True   # rule 8.6: while rule 8 (IDM taken, X, correction) is under way, it decides (Dec 11: 17:00, not 14:45)
