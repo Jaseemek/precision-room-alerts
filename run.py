@@ -118,7 +118,10 @@ def market_open(t):
     dt = datetime.fromtimestamp(t / 1000, timezone.utc)
     ny = dt.astimezone(NY) if NY else dt - timedelta(hours=5)
     wd, h = ny.weekday(), ny.hour
-    return not (wd == 5 or (wd == 4 and h >= 17) or (wd == 6 and h < 17))
+    # Dec 17: also the week's first trading hour (Sunday 18:00-19:00 New York): the feed starts it at Friday's price and
+    # draws the gap to the real open as trading (Nov 23: a false low 3,521.75, ~37 below OANDA's 3,558.63).
+    # 12 weeks: +99R / +67R -> +99R / +65R. (The daily break 17:00-18:00 is kept: dropping it cost -12R / -9R.)
+    return not (wd == 5 or (wd == 4 and h >= 17) or (wd == 6 and h < 19))
 
 
 def aggregate_4h(c1, hours=4):
