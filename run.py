@@ -42,7 +42,51 @@ def week_start(weeks_back):
     return monday - timedelta(weeks=weeks_back)
 
 
+OANDA_API = "https://api-fxpractice.oanda.com/v3/instruments/XAU_USD/candles"
+
+
+def source():
+    """Where the candles come from: OANDA (the same prices as the TradingView chart) when OANDA_TOKEN is set."""
+    return "oanda" if os.environ.get("OANDA_TOKEN") else "twelvedata"
+
+
+def fetch_oanda(start, interval="5min", step_ms=300000):
+    """XAU/USD candles from OANDA (free practice account API token). OANDA_PRICE: B (bid, like TradingView's
+    OANDA chart), M (mid) or A (ask)."""
+    gran = {"5min": "M5", "1h": "H1"}[interval]
+    px = os.environ.get("OANDA_PRICE", "B").upper()
+    key = {"B": "bid", "M": "mid", "A": "ask"}[px]
+    now_ms = datetime.now(timezone.utc).timestamp() * 1000
+    out, frm = [], int(start.timestamp())
+    for _ in range(6):   # 5,000 candles a request
+        q = urllib.parse.urlencode({"granularity": gran, "price": px, "from": frm, "count": 5000})
+        js = http_json(f"{OANDA_API}?{q}", headers={"Authorization": "Bearer " + os.environ["OANDA_TOKEN"],
+                                                     "Accept-Datetime-Format": "UNIX",
+                                                     "User-Agent": "precision-room-bot"})
+        cs = js.get("candles") or []
+        for v in cs:
+            t = int(float(v["time"]) * 1000)
+            if v.get("complete") and t + step_ms <= now_ms and market_open(t) and (not out or t > out[-1].t):
+                b = v[key]
+                out.append(Candle(t, float(b["o"]), float(b["h"]), float(b["l"]), float(b["c"])))
+        if len(cs) < 5000:
+            break
+        frm = int(float(cs[-1]["time"])) + 1
+    return out
+
+
 def fetch_5m(start, interval="5min", step_ms=300000):
+    """XAU/USD candles: OANDA when OANDA_TOKEN is set, else Twelve Data."""
+    if source() == "oanda":
+        try:
+            return fetch_oanda(start, interval, step_ms)
+        except Exception as e:   # never go silent: fall back to Twelve Data for this run
+            print("OANDA failed, using Twelve Data this run:", type(e).__name__, str(e)[:200])
+            os.environ.pop("OANDA_TOKEN", None)
+    return fetch_twelve(start, interval, step_ms)
+
+
+def fetch_twelve(start, interval="5min", step_ms=300000):
     """XAU/USD candles from Twelve Data (free plan: 800 requests a day; 5min uses 1 per run, 1h about 6 a day)."""
     q = urllib.parse.urlencode({"symbol": "XAU/USD", "interval": interval, "outputsize": 5000, "timezone": "UTC",
                                 "order": "ASC", "start_date": start.strftime("%Y-%m-%d %H:%M:%S"),
@@ -100,11 +144,14 @@ def candles_4h(state):
     """4H history from 1H candles, fetched only when a new 4H candle has closed (about 6 requests a day), cached."""
     now = int(time.time() * 1000)
     cache = state.get("c1h") or []
+    if state.get("c1h_src", "twelvedata") != source():
+        cache = []   # the feed changed: the 4H history must come from the same prices
     c4 = aggregate_4h([Candle(*x) for x in cache if market_open(x[0])])
     # refetch when nothing is cached, or a 4H candle has closed since the last cached one (+1 min for the data)
     if not c4 or now >= c4[-1].t + 2 * 4 * 3600000 + 60000:
         c1 = fetch_5m(week_start(26), "1h", 3600000)
         state["c1h"] = [[k.t, k.o, k.h, k.l, k.c] for k in c1]
+        state["c1h_src"] = source()
         c4 = aggregate_4h(c1)
     return c4
 
@@ -484,6 +531,7 @@ def main():
     cards = Cards(state.get("cards", {}), why_lines, plan_line)
     cards.apply_user((remote or {}).get("user"))
     ct_sent = state.get("ct_sent", [])
+    print("price feed:", source())
     c5 = fetch_5m(week_start(2))
     # the server wakes up just after each 5m candle closes; if the data source hasn't published it yet, wait a little
     expected = int(time.time() * 1000) // 300000 * 300000
