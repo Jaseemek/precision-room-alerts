@@ -488,6 +488,7 @@ class Engine:
         self.sweptLBar = self.sweptHBar = None
         self.voidSell = self.voidBuy = 0  # rule 3d.2: candles left in which the next new setup is liquidity
         self.bullBreakT = self.bearBreakT = None
+        self.dbs = []   # (close_t, direction, open time of the extreme it broke): DBs, for rule 8.5c
         self.breaks = []   # (close_time, bullBreakT, bearBreakT) of this timeframe, for lower timeframes
         self._hi = 0
         self.htfBullT = self.htfBearT = None
@@ -913,6 +914,8 @@ class Engine:
             if ((st.dbNow or st.dfNow) and st.trend == -1) or (st.ctNow and st.ctDir == -1):
                 self.bearBreakT = k.t
             self.breaks.append((close_t, self.bullBreakT, self.bearBreakT))
+            if st.dbNow and st.dbFromBar is not None and 0 <= st.dbFromBar < len(candles):
+                self.dbs.append((close_t, st.trend, candles[st.dbFromBar].t))
             self.trends.append((close_t, st.trend))
             self._update_htf(close_t)
             # pivots (ta.pivothigh / ta.pivotlow with pivLen candles each side)
@@ -1216,6 +1219,10 @@ MODE_5M = 1   # Dec 15 (trader): 5m only for entries inside 15m / 1H zones. 0 of
 ORIGIN_CAP = 48 * 3600 * 1000                      # 9.2: a zone stops steering price after 48 hours at most
 FAIL_TFS = ("15m",)                                # 9.4: a 15m zone that fails flips the bias ...
 FAIL_HOLD = 24 * 3600 * 1000                       # ... for 24 hours
+ # rule 8.5c (trader, Dec 16): a zone stands until its target, the structure low (sell) / high (buy) made after it, is
+# taken by a DB, or a body closes through its stop; WALL_EXT_CAP days at most. 0 = the old 5-day limit.
+WALL_EXT = 2
+WALL_EXT_CAP = 30 * 24 * 3600 * 1000
 WALL_DAYS = 5 * 24 * 3600 * 1000                   # 8.5: an unbroken opposite zone reached in the last 5 days caps counter-trades
 
 
@@ -1278,12 +1285,14 @@ class Context:
                 # 8.5: when a body first closed through the zone (its stop), whatever happened to its target
                 broken = None
                 for k in c5[lo:]:
-                    if k.t + 300000 - t > WALL_DAYS:
+                    if k.t + 300000 - t > (WALL_EXT_CAP if WALL_EXT else WALL_DAYS):
                         break
                     if (k.c > sl) if d == -1 else (k.c < sl):
                         broken = k.t + 300000
                         break
-                self.zones.append(dict(t=t, d=d, kind=kind, entry=entry, sl=sl, tg=tg, tf=tf, end=end, fail=fail, broken=broken, hit=hit, wall_only=bool(wo)))
+                # 8.5c: its structure target taken: the first DB its way that breaks an extreme made after it
+                done = next((x[0] for x in getattr(engines[tf], "dbs", []) if x[1] == d and x[0] > t and x[2] >= t - engines[tf].tf_ms), None)
+                self.zones.append(dict(t=t, d=d, kind=kind, entry=entry, sl=sl, tg=tg, tf=tf, end=end, fail=fail, broken=broken, hit=hit, wall_only=bool(wo), done=done))
         self.zones.sort(key=lambda z: z["t"])
 
     def trend(self, t):
@@ -1311,7 +1320,13 @@ class Context:
         closed through yet, still on the far side of price: a counter-trade toward it is only a retrace into it."""
         best = None
         for z in self.zones:
-            if z["d"] != -d or z["t"] >= t or t - z["t"] > WALL_DAYS or CTX_TFS[z["tf"]] < CTX_TFS.get(tf, 0):
+            if z["d"] != -d or z["t"] >= t or CTX_TFS[z["tf"]] < CTX_TFS.get(tf, 0):
+                continue
+            if WALL_EXT:
+                spent = z.get("done") is not None and z["done"] <= t
+                if t - z["t"] > WALL_EXT_CAP or (spent and (WALL_EXT == 1 or t - z["t"] > WALL_DAYS)):
+                    continue   # 2: the 5 days still hold; past them only a zone whose target is not taken stands
+            elif t - z["t"] > WALL_DAYS:
                 continue
             if z["broken"] is not None and z["broken"] <= t:
                 continue
