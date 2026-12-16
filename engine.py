@@ -1161,7 +1161,8 @@ class Engine:
                                             and (x.moveHi if TOOK_BEYOND == 2 else x.bosLvl) > max(self._HB[d][m.startBar:x.startBar + 1]))
                         madeIdm = lambda x: TOOK_BEYOND and m.recLow is not None and abs(x.bot - m.recLow) < 1e-9 and beyond(x)
                         cand = [x for x in self.shadow[d] if x.state == 3 and x.startBar > m.startBar and (x.bot >= m.top or madeIdm(x))
-                                and (x.strong or not self.s.ob_strong) and x.recLow is not None]
+                                and (x.strong or not self.s.ob_strong) and x.recLow is not None
+                                and (not TAKE_AFTER_BOS or getattr(x, "bosAt", -1) > getattr(m, "bosAt", 10 ** 9))]
                         if took:
                             # rule 3.1 / 3.13 (Dec 16, trader): an OB that took over keeps priority over internal OBs, but
                             # not over a newer OB whose own move went past its move's low (sell) / high (buy) before the
