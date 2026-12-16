@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 from engine import Context, Candle, Engine, Settings
 from cards import Cards, tg
+import watch
 
 SYMBOL = "XAUUSD"
 # timeframe -> minutes. Every timeframe is built from the same 5m candles, so one data request per run is enough.
@@ -634,7 +635,13 @@ def main():
     if c5:
         cards.track(c5)
         cards.prune(c5[-1].t + 300000)
-        state["cards"], state["ct_sent"] = cards.cards, ct_sent[-80:]
+        # OBs from the chart (watch.json) that the bot's own feed did not form (trader, Dec 16)
+        try:
+            sent += watch.run(c5, ct_sent, send, fmt, hhmm)
+        except Exception as e:   # the watch list must never stop the alerts
+            print("watch list skipped:", e)
+        ct_sent = [k for k in ct_sent if k.startswith("m|")][-60:] + [k for k in ct_sent if not k.startswith("m|")][-80:]
+        state["cards"], state["ct_sent"] = cards.cards, ct_sent
         state["rev"] = state.get("rev", 0) + 1
         sent += cards.sent
         state.pop("snapshot", None)

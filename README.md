@@ -18,3 +18,8 @@ Runs free on GitHub Actions, started on time by a free cron-job.org job (every 5
 POST `https://api.github.com/repos/<owner>/<repo>/actions/workflows/alerts.yml/dispatches`
 with body `{"ref":"main"}` and headers `Authorization: Bearer <fine-grained token, Actions: read and write, this repo only>`,
 `Accept: application/vnd.github+json`. Schedule: every 5 minutes, at second 20 if offered.
+
+## Chart watch list (`watch.json`)
+An OB you see on the TradingView chart that the bot's own price feed did not form (Dec 16: the 13:00 sell OB). Add it to
+`watch.json` with its IDM, entry, stop and target (IST times); the bot then sends "IDM taken", "entry" and the result to
+Telegram, like its own setups. Prices are the chart's.
