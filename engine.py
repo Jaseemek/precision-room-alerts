@@ -401,6 +401,8 @@ DEBUG_EXT = False
 TOOK_BEYOND = False   # rule 3.13 (Dec 16): a newer OB whose move went past the took-over OB's move replaces it
 SUB_ORDER = False   # rule 3.14b: use the 5m candles' order inside a 15m / 1H candle for the OB's BOS
 GUARD_TGT_LEN = 8   # rule 8.7b: candles each side of the counter's target high / low
+OB_IDM_LAST = 1        # Dec 16 (trader, 13:00 OB): the OB's IDM is the last correction leg's extreme before the BOS (rule 1.3), not the whole correction's
+TAKE_AFTER_BOS = 1     # Dec 16 (trader): a newer OB takes over only once the old one made its BOS on an earlier candle
 OF_EXT = 1             # Nov 11: the A -> B move must first take an earlier low / high (external liquidity)
 OF_WEAK = 1            # Nov 11: also need weak (no-strength) liquidity beyond B (1 any, 2 the nearest)
 OF_FVG_FILL = 2        # Nov 11 (trader): an order flow whose C filled the move's FVG is not rule 3.9 liquidity (on, Dec 16)
@@ -470,6 +472,7 @@ class Setup:
 class Engine:
     def __init__(self, tf_ms, settings=None, htf_ms=None, htf_breaks=None):
         self._obRef = {}
+        self._obRefH = {}
         self._obRef1 = {}
         self._HB = {1: [], -1: []}
         self._LB = {1: [], -1: []}
@@ -528,6 +531,7 @@ class Engine:
     def _ob_bos(self, s, d, i, h, trendOk):
         rr = self.s.rr
         s.bosLvl, s.bosBar = s.moveHi, s.moveBar
+        s.bosAt = i
         s.recLow, s.recBar = s.corrLow, s.corrBar
         s.moveHi, s.moveBar = h, i
         s.state = 3
@@ -576,6 +580,7 @@ class Engine:
             elif l < self._obRef.get(d, l1):
                 s.state = 2
                 s.corrLow, s.corrBar = l, i
+                s._legOn = False
         elif s.state == 2:
             if c > s.moveHi and self.s.ob_strong and not s.strong:
                 # Dec 15: the OB's move never broke the previous high / low: a weak high / low, only liquidity
@@ -591,7 +596,19 @@ class Engine:
             else:
                 if h > s.moveHi:
                     s.moveHi, s.moveBar = h, i   # rule 3.5: a wick above is a sweep, the BOS needs a body past it
-                if l < s.corrLow:
+                if OB_IDM_LAST and l < self._obRef.get(d, l1):
+                    # Dec 16 (trader, 15m 13:00 sell OB): the IDM is the recent high that created the BOS: a correction
+                    # candle after the price moved on again starts a new correction leg (rule 1.3), e.g. 3,669.81 (15:30)
+                    # -> 3,665.20 (17:00) -> 3,662.57 (18:15), BOS 18:30
+                    if getattr(s, "_legOn", False):
+                        s.corrLow, s.corrBar = l, i
+                        s._legOn = False
+                    elif l < s.corrLow:
+                        s.corrLow, s.corrBar = l, i
+                elif OB_IDM_LAST:
+                    if h > self._obRefH.get(d, h1):
+                        s._legOn = True
+                elif l < s.corrLow:
                     s.corrLow, s.corrBar = l, i
         elif s.state == 3:
             pass
@@ -1063,10 +1080,12 @@ class Engine:
                 self._sweeps(i, k.h, k.l, sH, sL, SP)
             self._obRef1 = self._obRef
             self._obRef = {}
+            self._obRefH = {}
             if self.s.ob_inside_void:
                 mH, mL = getattr(self, "obMH", None), getattr(self, "obML", None)
                 if mH is not None:
                     self._obRef = {1: mL, -1: -mH}
+                    self._obRefH = {1: mH, -1: -mL}
                 if mH is None or not (k.h <= mH and k.l >= mL):
                     self.obMH, self.obML = k.h, k.l
             argsB = (i, k.t, c0.h, c0.l, c0.c, c1.h, c1.l, c1.c, c2.l, buyOk)
@@ -1132,6 +1151,7 @@ class Engine:
                     stale = m.moveHi is not None and m.top is not None and m.moveHi - m.top >= self.s.stale_r * (m.top - m.bot)
                     took = self.s.ob_shadow_take >= 3 and getattr(m, "_took", False)
                     if (self.s.ob_shadow_take and 1 <= m.state <= 3 and (not took or TOOK_BEYOND)
+                            and (not TAKE_AFTER_BOS or (m.state == 3 and getattr(m, "bosAt", i) < i))
                             and (self.s.ob_shadow_take < 4 or stale or (CT_LOCAL_EX and self.st.ctLocal and self.st._ctLocalDir == d)) and (self.s.ob_shadow_take != 5 or self.tf_ms <= 15 * 60000)):
                         # Dec 15: a newer strong OB nearer to price that made its BOS replaces the one still waiting
                         # (Dec 14 15m: the 08:00 sell OB took over from the 05:45 one, whose IDM was never taken)
