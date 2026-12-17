@@ -243,14 +243,41 @@ def plan_line(d, entry, sl, tp, counter, kind):
 
 
 # ───────────── Alerts ─────────────
-def message(tf, ev):
+def ct_hold(ctx, tf, d, t, price):
+    """Dec 17 (trader): a confirmed counter-trade still waits while an opposite zone stands in the way: the 8.5 zone
+    (unbroken until a body closes past its stop) and / or the 9.7 OB (a 15m OB inside a 1H OB, until price trades past
+    it). Returns (lines, level to wait for) or None."""
+    if ctx is None:
+        return None
+    up, lines, lvl = d == 1, [], None
+    if ctx.counter_block(tf, d, t, price):
+        w = ctx.wall(tf, d, t, price)
+        if w:
+            zn = f"{w['tf']} {'sell' if w['d'] == -1 else 'buy'} {'OB' if w['kind'] == 'order block' else 'order flow'}"
+            lines.append(f"• the {zn} {fmt(w['entry'])}–{fmt(w['sl'])} is still unbroken {'above' if up else 'below'} "
+                         f"(rule 8.5): wait for a body close {'above' if up else 'below'} {fmt(w['sl'])}")
+            lvl = w["sl"]
+    ob = ctx.ob_wall(tf, d, t)
+    if ob:
+        edge = ob["hi"] if up else ob["lo"]
+        inside = f", inside the 1H {'sell' if up else 'buy'} OB {fmt(ob['h1']['lo'])}–{fmt(ob['h1']['hi'])}" if "h1" in ob else ""
+        lines.append(f"• the {ob['tf']} {'sell' if up else 'buy'} OB {fmt(ob['lo'])}–{fmt(ob['hi'])}{inside} is not broken "
+                     f"(rule 9.7): wait for price to trade {'above' if up else 'below'} {fmt(edge)} (wick or body)")
+        lvl = edge if lvl is None else (max(lvl, edge) if up else min(lvl, edge))
+    return (lines, lvl) if lines else None
+
+
+def message(tf, ev, hold=None):
     side = "BUY" if ev.d == 1 else "SELL"
     up = ev.d == 1
     if ev.what == "confirmed":
         return (f"🔄 {tf} counter-trade {side} confirmed · {hhmm(ev.close_t)}\n"
                 f"After the IDM, price corrected and a body closed {'above' if up else 'below'} X {fmt(ev.entry)}: "
                 f"price is reluctant to go {'down' if up else 'up'}.\n"
-                f"Counter {side.lower()}s (1:2) are allowed until the next DB / DF. I'll send the setups.")
+                + (f"Counter {side.lower()}s (1:2) are allowed until the next DB / DF. I'll send the setups." if not hold else
+                   f"⚠️ But respect the trend: {side.lower()}ing straight from an order flow / OB is risky while\n"
+                   + "\n".join(hold[0]) + "\n"
+                   f"{side.capitalize()}s only once price is {'above' if up else 'below'} {fmt(hold[1])}: wait for that break."))
     if ev.what == "watch":
         w = ev.why or {}
         lines = [f"👀 {side} · {tf} OB forming · {hhmm(ev.close_t)}" + (" (counter-trend)" if ev.counter else ""),
@@ -281,6 +308,9 @@ def build_view(engines, price, close_t, ctx=None):
         if ctx and st["ctPhase"] == 3 and st["ctDir"]:
             cb = ctx.counter_block(tf, st["ctDir"], close_t, price)
             st["ctBlock"] = cb[1] if cb else None
+            h = ct_hold(ctx, tf, st["ctDir"], close_t, price)
+            st["ctWait"] = (f"{'buys' if st['ctDir'] == 1 else 'sells'} wait until price is "
+                            f"{'above' if st['ctDir'] == 1 else 'below'} {fmt(h[1])}: " + "; ".join(x[2:] for x in h[0])) if h else None
         for z in st["setups"]:
             if z["stage"] == "valid" and ctx:
                 blk = ctx.block(tf, z["d"], close_t, z.get("counter"), price)
@@ -350,8 +380,8 @@ def _counter_text(tf, st):
     bull = st["trend"] == "bullish"
     if st["ctPhase"] == 3 and st["ctDir"]:
         s = "BUY" if st["ctDir"] == 1 else "SELL"
-        if st.get("ctBlock"):
-            return f"{tf}: counter-trade {s} is confirmed by the steps, but it doesn't count: {st['ctBlock']} (rule 8.5)."
+        if st.get("ctWait"):
+            return f"{tf}: counter-trade {s} is confirmed, but respect the trend: {st['ctWait']}."
         return f"{tf}: counter-trade {s} is confirmed, so counter {s.lower()}s are allowed (1:2) until the next DB / DF."
     if st["ctPhase"] in (1, 2) and st["ctX"] is not None:
         return (f"{tf}: IDM taken. If a candle body closes {'below' if bull else 'above'} X {fmt(st['ctX'])}, "
@@ -734,23 +764,11 @@ def main():
                         sent += 1
                 elif ev.kind == "counter-trade":
                     k = f"{tf}|{ev.d}|{ev.entry:.2f}"
-                    against = ctx is not None and ctx.counter_block(tf, ev.d, ev.close_t, px.get(ev.close_t))   # rule 8.5
-                    if k not in ct_sent and not against:
+                    # Dec 17 (trader): the counter is confirmed either way; a zone still in the way (8.5 / 9.7) only
+                    # means its trades wait for the break, and the message says which level
+                    if k not in ct_sent:
                         ct_sent.append(k)
-                        send(message(tf, ev))
-                        sent += 1
-                    elif k not in ct_sent and against:
-                        # say why it doesn't count, with the zone that cancels it (trader, Dec 14)
-                        ct_sent.append(k)
-                        w = ctx.wall(tf, ev.d, ev.close_t, px.get(ev.close_t))
-                        up = ev.d == 1
-                        side = "BUY" if up else "SELL"
-                        zn = f"{w['tf']} {'sell' if w['d'] == -1 else 'buy'} {'OB' if w['kind'] == 'order block' else 'order flow'}"
-                        send(f"🚫 {tf} counter-trade {side}: the steps are done, but it doesn't count · {hhmm(ev.close_t)}\n"
-                             f"A body closed {'above' if up else 'below'} X {fmt(ev.entry)}, but the {zn} "
-                             f"{fmt(w['entry'])}–{fmt(w['sl'])} {'above' if up else 'below'} is still unbroken (rule 8.5).\n"
-                             f"This move is only a retrace into that zone: it is still the {'sell' if up else 'buy'} side. "
-                             f"No counter {side.lower()}s until a body closes {'above' if up else 'below'} {fmt(w['sl'])}.")
+                        send(message(tf, ev, ct_hold(ctx, tf, ev.d, ev.close_t, px.get(ev.close_t))))
                         sent += 1
                 else:
                     blk = ctx.block(tf, ev.d, ev.close_t, ev.counter, px.get(ev.close_t)) if ctx else None   # rulebook 8.5 / 9
