@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from engine import Context, Candle, Engine, Settings, topdown
+from engine import Context, Candle, Engine, Settings, topdown, brief
 from cards import Cards, tg
 import watch
 
@@ -518,6 +518,73 @@ def send(text, html=False):
         tg("sendMessage", text=text)
 
 
+BRIEF_AT = (12, 0)   # IST: the daily brief goes out at the first run after this time, once a trading day
+
+
+def send_photo(png, caption, chat_id=None):
+    """A picture with an HTML caption (multipart upload)."""
+    if os.environ.get("DRY_RUN"):
+        print(f"--- sendPhoto ({len(png)} bytes) {caption[:300]}")
+        return True
+    import uuid
+    bnd = uuid.uuid4().hex
+    parts = []
+    for k, v in (("chat_id", str(chat_id or os.environ["TELEGRAM_CHAT_ID"])), ("caption", caption), ("parse_mode", "HTML")):
+        parts.append(f"--{bnd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
+    parts.append(f"--{bnd}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"brief.png\"\r\n"
+                 f"Content-Type: image/png\r\n\r\n".encode() + png + b"\r\n")
+    parts.append(f"--{bnd}--\r\n".encode())
+    req = urllib.request.Request(f"https://api.telegram.org/bot{os.environ['TELEGRAM_TOKEN']}/sendPhoto", data=b"".join(parts),
+                                 headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r).get("ok")
+
+
+def brief_chats():
+    """Who gets the brief: you, plus BRIEF_CHATS (comma-separated chat ids)."""
+    ids = [os.environ.get("TELEGRAM_CHAT_ID")] + [x.strip() for x in os.environ.get("BRIEF_CHATS", "").split(",")]
+    return [x for i, x in enumerate(ids) if x and x not in ids[:i]]
+
+
+def send_card(ctx, c5, days, title, caption, fallback, chats=None):
+    """The image card (cardimg.py) with a caption; the text card if drawing fails."""
+    t, p = c5[-1].t + 300000, c5[-1].c
+    try:
+        import cardimg
+        png = cardimg.render(brief(ctx, t, p, days), topdown(ctx, t, p), aggregate(c5, 60), p, t, title)
+    except Exception as e:
+        print("image card skipped:", e)
+        png = None
+    n = 0
+    for chat in chats or [None]:
+        try:
+            if png and send_photo(png, caption, chat):
+                n += 1
+                continue
+        except Exception as e:
+            print("photo failed:", e)
+        tg("sendMessage", text=fallback, parse_mode="HTML", disable_web_page_preview=True, **({"chat_id": chat} if chat else {}))
+        n += 1
+    return n
+
+
+def brief_caption(b):
+    return (f"📊 <b>Daily brief · XAUUSD</b>\n\n" + "\n".join(f"<b>{tf}:</b> {s}" for tf, s in b["tfs"])
+            + f"\n\n{'🟢' if b['favour'] == 1 else '🔴' if b['favour'] == -1 else '⚪'} <b>Plan:</b> {b['plan']}")[:1020]
+
+
+def brief_card(b, price, t):
+    """The daily brief as a Telegram card (HTML)."""
+    icon = {"Daily": "📅", "4H": "🕓", "1H": "🕐", "15m": "⏱"}
+    day = datetime.fromtimestamp(t / 1000, IST).strftime("%a %d %b")
+    out = [f"📊 <b>DAILY BRIEF · XAUUSD</b>", f"{day}  ·  <code>{fmt(price)}</code>", ""]
+    for tf, s in b["tfs"]:
+        out += [f"{icon.get(tf, '•')} <b>{tf}</b>", s, ""]
+    out.append(f"{'🟢' if b['favour'] == 1 else '🔴' if b['favour'] == -1 else '⚪'} <b>Plan:</b> {b['plan']}")
+    out.append("<i>Not financial advice. Wait for the setup alerts.</i>")
+    return "\n".join(out)
+
+
 def td_card(td, price, t):
     """The top-down note as a Telegram card (HTML)."""
     r0 = lambda p: f"{p:,.0f}"
@@ -693,9 +760,20 @@ def main():
         # top-down (Dec 17, trader): a note whenever the higher-timeframe picture or the level to wait for changes
         try:
             td = topdown(ctx, c5[-1].t + 300000, c5[-1].c)
+            days = candles_1d(state)
+            now_ist = datetime.fromtimestamp((c5[-1].t + 300000) / 1000, IST)
+            today = now_ist.strftime("%Y-%m-%d")
+            if (now_ist.hour, now_ist.minute) >= BRIEF_AT and state.get("brief_day") != today:
+                b = brief(ctx, c5[-1].t + 300000, c5[-1].c, days)
+                sent += send_card(ctx, c5, days, "DAILY BRIEF", brief_caption(b),
+                                  brief_card(b, c5[-1].c, c5[-1].t + 300000), brief_chats())
+                state["brief_day"] = today
+                state["td_sig"] = td["sig"]   # the brief already shows the picture
             if td["sig"] != state.get("td_sig"):
-                send(td_card(td, c5[-1].c, c5[-1].t + 300000), html=True)
-                sent += 1
+                f = td["favour"]
+                cap = (f"🧭 <b>Top-down changed</b>\n{'🟢' if f == 1 else '🔴' if f == -1 else '⚪'} "
+                       f"{brief(ctx, c5[-1].t + 300000, c5[-1].c, days)['plan']}")
+                sent += send_card(ctx, c5, days, "TOP-DOWN UPDATE", cap, td_card(td, c5[-1].c, c5[-1].t + 300000))
                 state["td_sig"] = td["sig"]
             state["td"] = td["lines"]
         except Exception as e:   # the top-down note must never stop the alerts

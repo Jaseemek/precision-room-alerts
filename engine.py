@@ -1696,3 +1696,79 @@ def topdown(ctx, t, price):
            tuple(sorted((tf, z["d"], round(z["entry"], 1)) for tf, z in stories.items())))
     return {"lines": lines, "sig": list(sig), "favour": favour, "wait": wait, "rows": rows, "walls": walls,
             "split": len(sides) == 2, "from": [z["tf"] for z in sorted(stories.values(), key=lambda z: -CTX_TFS[z["tf"]])]}
+
+
+# ───────────── Daily brief (Dec 17, trader): one short sentence per timeframe, for everyone using the bot ─────────────
+def brief(ctx, t, price, days):
+    """[(timeframe, sentence)] plus the plan, from the top-down read and the last two closed daily candles."""
+    from datetime import datetime, timedelta, timezone
+    td = topdown(ctx, t, price)
+    rows = {r["tf"]: r for r in td["rows"]}
+    side = lambda d: "buy" if d == 1 else "sell"
+    r0 = lambda p: f"{p:,.0f}"
+    out = []
+    days = [k for k in days if k.t + 86400000 <= t]
+    if len(days) >= 2 and "1D" in rows:
+        y, p = days[-1], days[-2]
+        name = lambda k: (datetime.fromtimestamp(k.t / 1000, timezone.utc) + timedelta(hours=7)).strftime("%A")
+        when = "Yesterday" if (t - (y.t + 86400000)) < 86400000 else f"On {name(y)}"
+        fell = y.c < y.o
+        if y.h > p.h and y.l < p.l:
+            s = f"{when} gold took both the previous day's high ({r0(p.h)}) and low ({r0(p.l)}), and closed {'down' if fell else 'up'}"
+        elif y.h > p.h:
+            s = (f"{when} gold took the previous day's high ({r0(p.h)}) and " +
+                 (f"fell back below it" if y.c < p.h else "closed above it"))
+        elif y.l < p.l:
+            s = (f"{when} gold took the previous day's low ({r0(p.l)}) and " +
+                 (f"bounced back above it" if y.c > p.l else "closed below it"))
+        else:
+            s = f"{when} gold stayed inside the previous day's range ({r0(p.l)}–{r0(p.h)})"
+        r = rows["1D"]
+        z = r.get("zone")
+        if z and not z["tg_hit"] and z["d"] != r["trend"]:
+            s += (f". The daily is {'bullish' if r['trend'] == 1 else 'bearish'}, but price is coming from the daily "
+                  f"{side(z['d'])} OB {r0(z['lo'])}–{r0(z['hi'])}")
+        if td["favour"]:
+            s += f": today we could expect {side(td['favour'])}s"
+        out.append(("Daily", s + "."))
+    if "4H" in rows:
+        r = rows["4H"]
+        z = r.get("zone")
+        idm = f" after taking the IDM ({r0(r['idm'])})" if r["idm_taken"] and r["idm"] is not None else ""
+        if z and z["lo"] <= price <= z["hi"]:
+            s = f"Price is mitigating the 4H {side(z['d'])} OB {r0(z['lo'])}–{r0(z['hi'])}{idm}"
+        elif z and not z["tg_hit"]:
+            s = (f"Price is {'up' if z['d'] == 1 else 'down'} from the 4H {side(z['d'])} OB {r0(z['lo'])}–{r0(z['hi'])}{idm}"
+                 + (f", heading for {r0(z['tg'])}" if z["tg"] is not None else ""))
+        else:
+            s = f"4H is {'bullish' if r['trend'] == 1 else 'bearish'}{idm}, no 4H zone in play"
+        out.append(("4H", s + "."))
+    walls = {w["d"]: w for w in td["walls"]}
+    if "1H" in rows:
+        r = rows["1H"]
+        e = ctx.engines["1H"].status()
+        s = f"1H is {'bullish' if r['trend'] == 1 else 'bearish'}"
+        w = walls.get(td["favour"]) if td["favour"] else None
+        if w and w["h1"]:
+            s += f"; the 1H {side(-w['d'])} OB {r0(w['h1'][0])}–{r0(w['h1'][1])} is the zone in the way"
+        elif e["rec"] is not None and not e["confirmed"]:
+            s += f"; its IDM {r0(e['rec'])} is not taken yet"
+        out.append(("1H", s + "."))
+    if "15m" in rows:
+        r = rows["15m"]
+        s = f"15m is {'bullish' if r['trend'] == 1 else 'bearish'}"
+        if r.get("ct"):
+            s += f", but a counter {side(r['ct'])} is confirmed"
+        w = walls.get(td["favour"]) if td["favour"] else None
+        if w:
+            s += f"; a 15m {side(-w['d'])} OB {r0(w['lo'])}–{r0(w['hi'])} sits {'above' if w['d'] == 1 else 'below'}"
+        out.append(("15m", s + "."))
+    f = td["favour"]
+    if f and td["wait"] and td["wait"][0] == f:
+        plan = (f"{side(f).capitalize()}s, but only after price trades {'above' if f == 1 else 'below'} "
+                f"{td['wait'][1]:,.2f}. Then look for 15m / 5m {side(f)} setups.")
+    elif f:
+        plan = f"Look for 15m / 5m {side(f)} setups."
+    else:
+        plan = "No clear higher-timeframe side: follow the 15m structure."
+    return {"tfs": out, "plan": plan, "favour": f}

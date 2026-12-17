@@ -39,3 +39,9 @@ for change, and answers "top-down?" in the chat.
 ## Replay
 `python3 replay.py` replays the last 12 weeks (`--one` one position at a time, `--set NAME=value` to try an engine
 setting, `--list` every trade). Prices are cached in `.replay_prices.json` (`--refresh` downloads them again).
+
+## Daily brief (Dec 17)
+Once a trading day (first run after 12:00 IST) the bot sends a 📊 image card: a 1H chart with the zones that matter, one
+short sentence each for Daily, 4H, 1H and 15m, and the plan. The same card is used for the 🧭 top-down note when the
+picture changes. Drawn by `cardimg.py` (matplotlib, see `requirements.txt`); if drawing fails, the text card goes out.
+Extra recipients: the `BRIEF_CHATS` secret (comma-separated Telegram chat ids).
