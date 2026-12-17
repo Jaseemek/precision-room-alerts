@@ -28,3 +28,14 @@ Telegram, like its own setups. Prices are the chart's.
 Every OB the trader marked on a chart is a check: `python3 golden.py` (saved prices) or `python3 golden.py --refresh`.
 GitHub runs it on every push. PASS = the bot finds the trader's OB, candle, zone and IDM; KNOWN = a difference we
 understand (reported, not failing); FAIL = a change broke something the trader taught.
+
+## Top-down note (Dec 17)
+Every run the bot reads the daily and 4H the way the trader does: structure, IDM taken or not, and the 4H / daily zone
+price is coming from (reached, not broken) with its target. Both stories are kept; the side they point to is the side to
+look for on 15m / 5m. Rule 9.7: a 15m OB the other way that sits inside a 1H OB and is not broken by a wick or a body
+holds back counter-trend setups toward it. The bot sends a 🧭 note when the favoured side, the zones or the level to wait
+for change, and answers "top-down?" in the chat.
+
+## Replay
+`python3 replay.py` replays the last 12 weeks (`--one` one position at a time, `--set NAME=value` to try an engine
+setting, `--list` every trade). Prices are cached in `.replay_prices.json` (`--refresh` downloads them again).

@@ -45,6 +45,12 @@ STRUCT = [
          at="2026-12-16 23:30", trend="bullish", ext=3852.46, idm=3631.08, confirmed=True, tol=3.0),
 ]
 
+# Context: at this time a setup on this timeframe this way is held back by this rule (rulebook 8.5 / 9)
+BLOCKS = [
+    dict(name="15m Dec 17: counter buy confirmed, but a 15m sell OB inside a 1H sell OB is not broken yet: no buys (rule 9.7)",
+         tf="15m", side="buy", at="2026-12-17 08:15", counter=True, rule="9.7"),
+]
+
 
 def _ms(s):
     return int(datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=run.IST).timestamp() * 1000)
@@ -120,9 +126,24 @@ def check_struct(case, c5, c1h):
     return ok, got, want
 
 
+def check_block(case, c5, c1h):
+    import replay
+    from engine import Context
+    at = _ms(case["at"])
+    c5b = [k for k in c5 if k.t + 300000 <= at]
+    c1b = [k for k in c1h if k.t + 3600000 <= at]
+    engines, _ = replay.build(c5b, c1b)
+    blk = Context(engines, c5b).block(case["tf"], 1 if case["side"] == "buy" else -1, at, case["counter"], c5b[-1].c)
+    return (blk is not None and blk[0] == case["rule"]), (f"held back, rule {blk[0]}: {blk[1]}" if blk else "let through")
+
+
 def main():
     c5, c1h = load_prices("--refresh" in sys.argv)
     fails = 0
+    for case in BLOCKS:
+        ok, got = check_block(case, c5, c1h)
+        fails += 0 if ok else 1
+        print(f"{'PASS' if ok else 'FAIL':5s} {case['name']}\n      bot: {got}")
     for case in STRUCT:
         ok, got, want = check_struct(case, c5, c1h)
         fails += 0 if ok else 1

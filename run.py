@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from engine import Context, Candle, Engine, Settings
+from engine import Context, Candle, Engine, Settings, topdown
 from cards import Cards, tg
 import watch
 
@@ -285,7 +285,11 @@ def build_view(engines, price, close_t, ctx=None):
             if z["stage"] == "valid" and ctx:
                 blk = ctx.block(tf, z["d"], close_t, z.get("counter"), price)
                 z["blocked"] = blk[1] if blk else None
-    return {"price": price, "t": close_t, "tfs": tfs, "bias": ctx.bias(close_t, price) if ctx else None}
+    try:
+        td = topdown(ctx, close_t, price)["lines"] if ctx else None
+    except Exception:
+        td = None
+    return {"price": price, "t": close_t, "tfs": tfs, "bias": ctx.bias(close_t, price) if ctx else None, "td": td}
 
 
 def parse(text):
@@ -299,6 +303,8 @@ def parse(text):
         intent = "help"
     elif re.search(r"without (me )?asking|by (your|it)self|automatic|notif|will you (message|alert|send|tell)|do you (message|alert|send)|send me (an )?alert|alert me|are you (working|running|alive|there|on)|you there|how do you work|who are you|what do you do", t):
         intent = "about"
+    elif re.search(r"top.?down|\bhtf\b|higher time|big picture|\boverall\b", t):
+        intent = "topdown"
     elif re.search(r"\b(why|explain|reason|valid\?)", t):
         intent = "why"
     elif re.search(r"full|status|everything|overview|all tf", t):
@@ -405,15 +411,18 @@ def answer(intent, tf, side, view):
         return "👍"
     if intent == "help":
         return ("Ask me anything about the chart, for example:\n• what's the scenario on 15m?\n• any buy setup?\n"
-                "• why is this setup valid?\n• IDM / DF levels?\n• counter-trade?\n• price?\n"
+                "• why is this setup valid?\n• top-down?\n• IDM / DF levels?\n• counter-trade?\n• price?\n"
                 "I also alert you by myself when a setup is ready or price reaches the entry.")
     if intent == "price":
         return price
+    if intent == "topdown":
+        return f"🧭 Top-down · {price}\n" + "\n".join(view.get("td") or ["Not ready yet: ask again after the next 5m close."])
     if intent == "about":
         return ("Yes. I stay quiet and only message you when there's a trade setup. I check Daily, 4H, 1H, 15m and 5m silently at every 5m close, and I message only for:\n"
                 "• 🟢/🔴 a setup that is ready (every rule met) and when price reaches its entry\n"
                 "• 🔄 a counter-trade confirmation\n"
                 "• ⚡ early counter-trend setups (before the 15m break)\n"
+                "• 🧭 a top-down note when the daily / 4H picture or the level to wait for changes\n"
                 f"Each alert says why, rule by rule. Last check: {hhmm(view['t'])}, gold {fmt(view['price'])}. "
                 "No setup, no message. Ask me anytime and I'll reply.")
     if intent in ("structure", "levels"):
@@ -452,7 +461,7 @@ def reply(text, view):
 def build_answers(view):
     """Every answer the instant-reply helper may need, keyed intent|tf|side."""
     out = {}
-    for intent in ("summary", "help", "about", "price", "structure", "levels", "counter", "setups", "why", "full", "thanks"):
+    for intent in ("summary", "help", "about", "price", "topdown", "structure", "levels", "counter", "setups", "why", "full", "thanks"):
         for tf in ("all",) + tuple(view["tfs"]):
             for side in (("any", "buy", "sell") if intent in ("setups", "why") else ("any",)):
                 out[f"{intent}|{tf}|{side}"] = answer(intent, tf, side, view)
@@ -631,6 +640,16 @@ def main():
         print(f"{tf}: last closed {datetime.fromtimestamp(last_close/1000, IST):%d %b %H:%M IST}, "
               f"structure {eng.status()['trend']}, {len(events)} events in history")
     if c5 and ctx:
+        # top-down (Dec 17, trader): a note whenever the higher-timeframe picture or the level to wait for changes
+        try:
+            td = topdown(ctx, c5[-1].t + 300000, c5[-1].c)
+            if td["sig"] != state.get("td_sig"):
+                send(f"🧭 Top-down · gold {fmt(c5[-1].c)} · {hhmm(c5[-1].t + 300000)}\n" + "\n".join(td["lines"]))
+                sent += 1
+                state["td_sig"] = td["sig"]
+            state["td"] = td["lines"]
+        except Exception as e:   # the top-down note must never stop the alerts
+            print("top-down skipped:", e)
         # a card still waiting for price is cancelled as soon as the bias turns against it (rulebook 9)
         now = c5[-1].t + 300000
         for c in list(cards.cards.values()):

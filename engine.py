@@ -970,6 +970,7 @@ class Engine:
         self.extOB = {}
         self.guardTgt = {}          # rule 8.7b: d -> [extreme OB stop side (buy space), FVG fill level (buy space), since]
         self.readyOB = []
+        self.obsFormed = []   # rule 9.7: (close_t, d, low, high) of every OB when its BOS is made
         self.guardSpans = []     # rule 8.7: [from, to, g, ctX, close, level]   # rule 8.6b: [from, to, dir] while a local counter-trade confirmation stands
         for i, k in enumerate(candles):
             self._i = i
@@ -1243,6 +1244,8 @@ class Engine:
                 if x.validNow:
                     self.readyOB.append((close_t, d, "order block", d * x.entry, d * x.sl, self._target(d, d * x.entry), True))   # rule 8.5: an OB with its IDM taken stands as a wall
             for s, d in [(x, 1) for x in self._allOB(1)] + [(x, -1) for x in self._allOB(-1)] + [(self.ofBuy, 1), (self.ofSell, -1)]:
+                if s.kind == "order block" and getattr(s, "_bosNow", False) and s.state == 3:
+                    self.obsFormed.append((close_t, d, min(d * s.top, d * s.bot), max(d * s.top, d * s.bot)))
                 if s.kind == "order block" and s.watchNow and s.state == 3:
                     events.append(Event(k.t, close_t, s.kind, "watch", d, d * s.entry, d * s.sl, d * s.tp, s.counter, dict(s.info or {}, htfOk=s.htfOk)))
                 if s.entryNow:
@@ -1355,6 +1358,13 @@ FAIL_HOLD = 24 * 3600 * 1000                       # ... for 24 hours
 WALL_EXT = 2
 WALL_EXT_CAP = 30 * 24 * 3600 * 1000
 WALL_DAYS = 5 * 24 * 3600 * 1000                   # 8.5: an unbroken opposite zone reached in the last 5 days caps counter-trades
+# rule 9.7 (Dec 17, trader): a 15m OB the other way that sits inside a 1H OB, not yet broken by a wick or a body, stands
+# in the way: no 15m / 5m setups toward it ("directly going for buy with bullish OF or OB is risky") until price trades
+# past it. 0 off · 1 any unbroken 1H OB the other way · 2 a 15m OB inside a 1H OB (the trader's words)
+BLOCK_OB = 2
+BLOCK_CT = 1          # 1: only for setups against that timeframe's structure (counter-trend)
+BLOCK_TFS = ("15m", "5m")
+BLOCK_DAYS = 5 * 24 * 3600 * 1000
 
 
 def _hm(ms):
@@ -1425,6 +1435,14 @@ class Context:
                 done = next((x[0] for x in getattr(engines[tf], "dbs", []) if x[1] == d and x[0] > t and x[2] >= t - engines[tf].tf_ms), None)
                 self.zones.append(dict(t=t, d=d, kind=kind, entry=entry, sl=sl, tg=tg, tf=tf, end=end, fail=fail, broken=broken, hit=hit, wall_only=bool(wo), done=done))
         self.zones.sort(key=lambda z: z["t"])
+        # rule 9.7: OBs on 15m and 1H, with when a wick or a body first traded past their far edge
+        self.obz = []
+        for tf in ("15m", "1H"):
+            for (t, d, lo, hi) in getattr(engines.get(tf), "obsFormed", []) if tf in engines else []:
+                i = bisect.bisect_left(T, t)
+                broken = next((k.t + 300000 for k in c5[i:] if (k.h > hi if d == -1 else k.l < lo)
+                               or k.t - t > BLOCK_DAYS), None)
+                self.obz.append(dict(tf=tf, t=t, d=d, lo=lo, hi=hi, broken=broken))
 
     def trend(self, t):
         e = self.engines.get(TREND_TF)
@@ -1503,6 +1521,33 @@ class Context:
                                f"{'below' if g == 1 else 'above'} {_fmt(lv * g)}")
         return None
 
+    def ob_wall(self, tf, d, t):
+        """Rule 9.7: the OB the other way that stands in the way of a d setup at t, or None."""
+        if not BLOCK_OB or tf not in BLOCK_TFS:
+            return None
+        live = lambda z: z["d"] == -d and z["t"] <= t and t - z["t"] <= BLOCK_DAYS and (z["broken"] is None or z["broken"] > t)
+        h1 = [z for z in self.obz if z["tf"] == "1H" and live(z)]
+        if BLOCK_OB == 1:
+            return min(h1, key=lambda z: z["hi"] if d == 1 else -z["lo"], default=None)
+        m15 = [dict(z, h1=h) for z in self.obz if z["tf"] == "15m" and live(z)
+               for h in h1 if z["lo"] <= h["hi"] and z["hi"] >= h["lo"]]
+        return min(m15, key=lambda z: z["hi"] if d == 1 else -z["lo"], default=None)
+
+    def ob_block(self, tf, d, t, counter=False):
+        w = self.ob_wall(tf, d, t)
+        if not w:
+            return None
+        if BLOCK_CT and not counter:
+            e = self.engines.get(tf)
+            row = _last_before(e.trends, t + 1) if e else None
+            if row and row[1] == d:
+                return None
+        side = "buy" if d == 1 else "sell"
+        edge = w["hi"] if d == 1 else w["lo"]
+        inside = f", inside the 1H {'sell' if d == 1 else 'buy'} OB {_fmt(w['h1']['lo'])}–{_fmt(w['h1']['hi'])}" if "h1" in w else ""
+        return ("9.7", f"the {w['tf']} {'sell' if d == 1 else 'buy'} OB {_fmt(w['lo'])}–{_fmt(w['hi'])} ({_hm(w['t'])}){inside} "
+                       f"is not broken yet: no {side}s until price trades {'above' if d == 1 else 'below'} {_fmt(edge)}")
+
     def htf_zone(self, d, t, price=None):
         """Dec 15: the 15m / 1H zone of direction d that price reached and that is still in play at t (latest first)."""
         for z in reversed(self.zones):
@@ -1537,6 +1582,9 @@ class Context:
             cb = self.counter_block(tf, d, t, price)
             if cb:
                 return cb
+        ob = self.ob_block(tf, d, t, counter)
+        if ob:
+            return ob
         if not counter and CT_GUARD == 2 and tf in GUARD_TFS:
             gb = self.guard_block(tf, d, t)
             if gb:
@@ -1562,3 +1610,82 @@ class Context:
         tr = self.trend(t)
         head = f"{TREND_TF} {'bullish' if tr == 1 else 'bearish' if tr == -1 else '?'}"
         return f"Context: {head} · " + (" · ".join(parts) if parts else "no unbroken zone near price")
+
+
+# ───────────── Top-down (Dec 17, trader): read every timeframe, keep both higher-timeframe stories, then the lower one ─────────────
+TD_ORIGIN_DAYS = 10 * 24 * 3600 * 1000   # a 4H / daily zone price reached counts as "coming from" for this long, unless broken
+
+
+def topdown(ctx, t, price):
+    """The picture a trader writes down before looking for an entry: {'lines': [...], 'sig': ..., 'favour': d or 0, 'wait': level}."""
+    E = ctx.engines
+    nm = lambda z: f"{z['tf']} {'buy' if z['d'] == 1 else 'sell'} {'OB' if z['kind'] == 'order block' else 'order flow'}"
+    lines, stories = [], {}
+    for tf in ("1D", "4H"):
+        if tf not in E:
+            continue
+        st = E[tf].status()
+        bull = st["trend"] == "bullish"
+        idm = st["rec"]
+        s = f"{tf}: {'bullish' if bull else 'bearish'}"
+        if idm is not None:
+            s += f", IDM {_fmt(idm)} {'taken: ' + ('high' if bull else 'low') + ' ' + _fmt(st['ext']) + ' confirmed' if st['confirmed'] else 'not taken yet'}"
+        o = None
+        for z in reversed(ctx.zones):
+            if z["tf"] == tf and not z.get("wall_only") and z["t"] <= t and t - z["t"] <= TD_ORIGIN_DAYS \
+                    and (z["broken"] is None or z["broken"] > t):
+                o = z
+                break
+        if o:
+            hit = o.get("hit") is not None and o["hit"] <= t
+            s += (f" · coming from the {nm(o)} {_fmt(min(o['entry'], o['sl']))}–{_fmt(max(o['entry'], o['sl']))} "
+                  f"(reached {_hm(o['t'])}, not broken)")
+            if o["tg"] is not None:
+                s += f" · target {_fmt(o['tg'])}{' taken' if hit else ''}"
+            if not hit:
+                stories[tf] = o
+        lines.append(s)
+    for tf in ("1H", "15m"):
+        if tf not in E:
+            continue
+        st = E[tf].status()
+        s = f"{tf}: {st['trend']}"
+        if st["ctPhase"] == 3 and st["ctDir"]:
+            s += f" · counter {'buy' if st['ctDir'] == 1 else 'sell'} confirmed"
+        lines.append(s)
+    # both stories are kept; the newest higher-timeframe zone still working toward its target sets the side to look for
+    sides = {z["d"] for z in stories.values()}
+    favour, why = 0, ""
+    if len(sides) == 1:
+        favour = next(iter(sides))
+        why = (f"{'buys' if favour == 1 else 'sells'} favoured: price is coming from the "
+               + " and the ".join(nm(z) for z in sorted(stories.values(), key=lambda z: -CTX_TFS[z["tf"]])))
+    elif len(sides) == 2:
+        z = max(stories.values(), key=lambda z: z["t"])
+        favour = z["d"]
+        why = (f"daily and 4H point different ways; the newer one, the {nm(z)}, is in play: "
+               f"{'buys' if favour == 1 else 'sells'} first, lower timeframes decide")
+    wait = None
+    for d in (1, -1):
+        w = ctx.ob_wall("15m", d, t)
+        if w:
+            edge = w["hi"] if d == 1 else w["lo"]
+            inside = f" inside the 1H OB {_fmt(w['h1']['lo'])}–{_fmt(w['h1']['hi'])}" if "h1" in w else ""
+            lines.append(f"In the way of {'buys' if d == 1 else 'sells'}: 15m {'sell' if d == 1 else 'buy'} OB "
+                         f"{_fmt(w['lo'])}–{_fmt(w['hi'])}{inside}, not broken (rule 9.7)")
+            if d == favour or not favour:
+                wait = (d, edge)
+    if favour:
+        plan = why[0].upper() + why[1:] + "."
+        side = "buy" if favour == 1 else "sell"
+        if wait and wait[0] == favour:
+            plan += (f" Don't {side} straight away: wait for price to trade {'above' if favour == 1 else 'below'} "
+                     f"{_fmt(wait[1])} (wick or body), then look for 15m / 5m {side} setups.")
+        else:
+            plan += f" Look for 15m / 5m {'buy' if favour == 1 else 'sell'} setups."
+    else:
+        plan = "No higher-timeframe zone in play: follow the 15m structure."
+    lines.append("Plan: " + plan)
+    sig = (favour, round(wait[1], 1) if wait else None,
+           tuple(sorted((tf, z["d"], round(z["entry"], 1)) for tf, z in stories.items())))
+    return {"lines": lines, "sig": list(sig), "favour": favour, "wait": wait}
