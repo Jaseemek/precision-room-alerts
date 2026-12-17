@@ -511,8 +511,58 @@ def push_answers(view, cards=None, keep=None):
         print("reply helper update failed:", e)
 
 
-def send(text):
-    tg("sendMessage", text=text)
+def send(text, html=False):
+    if html:
+        tg("sendMessage", text=text, parse_mode="HTML", disable_web_page_preview=True)
+    else:
+        tg("sendMessage", text=text)
+
+
+def td_card(td, price, t):
+    """The top-down note as a Telegram card (HTML)."""
+    r0 = lambda p: f"{p:,.0f}"
+    trend = lambda d: "🟢 Bullish" if d == 1 else "🔴 Bearish"
+    side = lambda d: "buy" if d == 1 else "sell"
+    out = [f"🧭 <b>TOP-DOWN · XAUUSD</b>", f"<code>{fmt(price)}</code>  ·  {hhmm(t)} IST", ""]
+    for r in td["rows"]:
+        name = {"1D": "DAILY", "15m": "15M"}.get(r["tf"], r["tf"])
+        if "zone" not in r:
+            ct = f"  ·  🔄 counter-{side(r['ct'])} ✓" if r.get("ct") else ""
+            out.append(f"<b>{name}</b>  {trend(r['trend'])}{ct}")
+            continue
+        out.append(f"<b>{name}</b>  {trend(r['trend'])}")
+        sub = []
+        if r["idm"] is not None:
+            sub.append(f"{'✅' if r['idm_taken'] else '⏳'} IDM {r0(r['idm'])} {'taken' if r['idm_taken'] else 'not taken'}")
+        z = r["zone"]
+        if z:
+            inside = z["lo"] <= price <= z["hi"]
+            sub.append(f"📦 {'In' if inside else 'From'} {side(z['d'])} {'OB' if 'OB' in z['name'] else 'order flow'} "
+                       f"<b>{r0(z['lo'])} – {r0(z['hi'])}</b>")
+            if z["tg"] is not None:
+                sub.append(f"🎯 Target {r0(z['tg'])}{'  ✓ hit' if z['tg_hit'] else ''}")
+        for i, x in enumerate(sub):
+            out.append(f"   {'└' if i == len(sub) - 1 else '├'} {x}")
+        out.append("")
+    if out[-1] != "":
+        out.append("")
+    for w in td["walls"]:
+        h1 = f"\ninside 1H OB {r0(w['h1'][0])} – {r0(w['h1'][1])}" if w["h1"] else ""
+        out.append(f"<blockquote>🚧 <b>In the way of {side(w['d'])}s</b>\n"
+                   f"15m {side(-w['d'])} OB {r0(w['lo'])} – {r0(w['hi'])}{h1}</blockquote>")
+    f = td["favour"]
+    if f:
+        out.append(f"{'🟢' if f == 1 else '🔴'} <b>BIAS · {side(f).upper()}</b>" + ("  <i>(daily and 4H split)</i>" if td["split"] else ""))
+        src = " + ".join({"1D": "daily"}.get(x, x) for x in td["from"])
+        out.append(f"<i>coming from the {src} {side(f)} OB{'s' if len(td['from']) > 1 else ''}</i>")
+        if td["wait"] and td["wait"][0] == f:
+            out.append(f"⏳ Wait for a trade {'above' if f == 1 else 'below'} <b>{fmt(td['wait'][1])}</b>")
+            out.append(f"👉 Then look for 15m / 5m {side(f)}s")
+        else:
+            out.append(f"👉 Look for 15m / 5m {side(f)} setups")
+    else:
+        out.append("⚪ <b>NO HTF BIAS</b>\n👉 Follow the 15m structure")
+    return "\n".join(out)
 
 
 def load_env(path=".env"):
@@ -644,7 +694,7 @@ def main():
         try:
             td = topdown(ctx, c5[-1].t + 300000, c5[-1].c)
             if td["sig"] != state.get("td_sig"):
-                send(f"🧭 Top-down · gold {fmt(c5[-1].c)} · {hhmm(c5[-1].t + 300000)}\n" + "\n".join(td["lines"]))
+                send(td_card(td, c5[-1].c, c5[-1].t + 300000), html=True)
                 sent += 1
                 state["td_sig"] = td["sig"]
             state["td"] = td["lines"]

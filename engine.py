@@ -1620,7 +1620,7 @@ def topdown(ctx, t, price):
     """The picture a trader writes down before looking for an entry: {'lines': [...], 'sig': ..., 'favour': d or 0, 'wait': level}."""
     E = ctx.engines
     nm = lambda z: f"{z['tf']} {'buy' if z['d'] == 1 else 'sell'} {'OB' if z['kind'] == 'order block' else 'order flow'}"
-    lines, stories = [], {}
+    lines, stories, rows, walls = [], {}, [], []
     for tf in ("1D", "4H"):
         if tf not in E:
             continue
@@ -1644,6 +1644,9 @@ def topdown(ctx, t, price):
                 s += f" · target {_fmt(o['tg'])}{' taken' if hit else ''}"
             if not hit:
                 stories[tf] = o
+        rows.append(dict(tf=tf, trend=1 if bull else -1, idm=idm, idm_taken=bool(st["confirmed"]), ext=st["ext"],
+                         zone=(dict(name=nm(o), d=o["d"], lo=min(o["entry"], o["sl"]), hi=max(o["entry"], o["sl"]),
+                                    t=o["t"], tg=o["tg"], tg_hit=hit) if o else None)))
         lines.append(s)
     for tf in ("1H", "15m"):
         if tf not in E:
@@ -1652,6 +1655,8 @@ def topdown(ctx, t, price):
         s = f"{tf}: {st['trend']}"
         if st["ctPhase"] == 3 and st["ctDir"]:
             s += f" · counter {'buy' if st['ctDir'] == 1 else 'sell'} confirmed"
+        rows.append(dict(tf=tf, trend=1 if st["trend"] == "bullish" else -1,
+                         ct=st["ctDir"] if st["ctPhase"] == 3 and st["ctDir"] else 0))
         lines.append(s)
     # both stories are kept; the newest higher-timeframe zone still working toward its target sets the side to look for
     sides = {z["d"] for z in stories.values()}
@@ -1670,6 +1675,7 @@ def topdown(ctx, t, price):
         w = ctx.ob_wall("15m", d, t)
         if w:
             edge = w["hi"] if d == 1 else w["lo"]
+            walls.append(dict(d=d, lo=w["lo"], hi=w["hi"], edge=edge, h1=(w["h1"]["lo"], w["h1"]["hi"]) if "h1" in w else None))
             inside = f" inside the 1H OB {_fmt(w['h1']['lo'])}–{_fmt(w['h1']['hi'])}" if "h1" in w else ""
             lines.append(f"In the way of {'buys' if d == 1 else 'sells'}: 15m {'sell' if d == 1 else 'buy'} OB "
                          f"{_fmt(w['lo'])}–{_fmt(w['hi'])}{inside}, not broken (rule 9.7)")
@@ -1688,4 +1694,5 @@ def topdown(ctx, t, price):
     lines.append("Plan: " + plan)
     sig = (favour, round(wait[1], 1) if wait else None,
            tuple(sorted((tf, z["d"], round(z["entry"], 1)) for tf, z in stories.items())))
-    return {"lines": lines, "sig": list(sig), "favour": favour, "wait": wait}
+    return {"lines": lines, "sig": list(sig), "favour": favour, "wait": wait, "rows": rows, "walls": walls,
+            "split": len(sides) == 2, "from": [z["tf"] for z in sorted(stories.values(), key=lambda z: -CTX_TFS[z["tf"]])]}
