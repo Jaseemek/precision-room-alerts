@@ -152,8 +152,76 @@ async function cardMessage(text, data, user, env) {
   return null;
 }
 
+// ───── Members: anyone can ask to join with /start; you approve them; approved members get the daily brief ─────
+const getSubs = async (env) => JSON.parse((await env.KV.get("subs")) || "{}");
+const putSubs = (env, s) => env.KV.put("subs", JSON.stringify(s));
+const who = (u) => [u.first_name, u.last_name].filter(Boolean).join(" ") + (u.username ? ` (@${u.username})` : "");
+
+async function memberMessage(m, env) {
+  const subs = await getSubs(env);
+  const id = String(m.chat.id);
+  const me = subs[id];
+  const t = (m.text || "").trim().toLowerCase();
+  if (t === "/stop") {
+    if (me) { delete subs[id]; await putSubs(env, subs); }
+    return "You've left Precision Room. Send /start anytime to ask to join again.";
+  }
+  if (!me) {
+    subs[id] = { name: who(m.from || {}), status: "pending", t: Date.now() };
+    await putSubs(env, subs);
+    await tgCall(env, "sendMessage", { chat_id: env.CHAT_ID, text: `🆕 Join request\n${subs[id].name}\nid ${id}`,
+      reply_markup: { inline_keyboard: [[{ text: "✅ Approve", callback_data: `sub_ok|${id}` }, { text: "❌ Reject", callback_data: `sub_no|${id}` }]] } });
+    return "👋 Welcome to Precision Room.\nYour request to join is sent. Once you're approved you'll get the daily XAUUSD top-down brief here.";
+  }
+  if (me.status === "pending") return "⏳ Your request is still waiting for approval.";
+  if (me.status === "approved") return "✅ You're in. The daily XAUUSD brief arrives here after 12:00 IST each trading day. Send /stop to leave.";
+  return "Sorry, access isn't open for you right now.";
+}
+
+async function ownerCommand(text, env) {
+  const t = text.trim();
+  if (/^\/users\b/i.test(t)) {
+    const subs = await getSubs(env);
+    const rows = Object.entries(subs);
+    if (!rows.length) return "No members yet. Share the bot's link; people press Start and you approve them here.";
+    const line = ([id, s]) => `• ${s.name || "?"} · id ${id}`;
+    const by = (st) => rows.filter(([, s]) => s.status === st);
+    return [`✅ Approved (${by("approved").length})`, ...by("approved").map(line), "", `⏳ Pending (${by("pending").length})`, ...by("pending").map(line),
+      "", "Remove someone: /remove <id>"].join("\n");
+  }
+  const rm = t.match(/^\/remove\s+(-?\d+)/i);
+  if (rm) {
+    const subs = await getSubs(env);
+    if (!subs[rm[1]]) return "No member with that id.";
+    const name = subs[rm[1]].name;
+    delete subs[rm[1]];
+    await putSubs(env, subs);
+    return `Removed ${name}. They no longer get the brief.`;
+  }
+  return null;
+}
+
+async function onMemberTap(q, act, id, env) {
+  const subs = await getSubs(env);
+  const s = subs[id];
+  if (!s) {
+    await tgCall(env, "answerCallbackQuery", { callback_query_id: q.id, text: "That request is gone." });
+    return null;
+  }
+  s.status = act === "sub_ok" ? "approved" : "rejected";
+  await putSubs(env, subs);
+  await tgCall(env, "answerCallbackQuery", { callback_query_id: q.id, text: act === "sub_ok" ? "Approved ✅" : "Rejected" });
+  await tgCall(env, "editMessageText", { chat_id: q.message.chat.id, message_id: q.message.message_id,
+    text: `${act === "sub_ok" ? "✅ Approved" : "❌ Rejected"}: ${s.name}\nid ${id}` });
+  if (act === "sub_ok") {
+    await tgCall(env, "sendMessage", { chat_id: id, text: "🎉 You're approved! You'll get the daily XAUUSD top-down brief here after 12:00 IST each trading day. Send /stop to leave." });
+  }
+  return null;
+}
+
 async function onTap(q, env) {
   const [act, id] = String(q.data || "").split("|");
+  if (act === "sub_ok" || act === "sub_no") return onMemberTap(q, act, id, env);
   const data = JSON.parse((await env.KV.get("answers")) || "{}");
   const c0 = (data.cards || {})[id];
   if (!c0) {
@@ -196,7 +264,8 @@ export default {
       if (req.headers.get("X-Key") !== env.WORKER_KEY) return new Response("forbidden", { status: 403 });
       const data = JSON.parse((await env.KV.get("answers")) || "{}");
       const user = JSON.parse((await env.KV.get("user")) || "{}");
-      return Response.json({ keep: data.keep || {}, user });
+      const subs = Object.entries(await getSubs(env)).filter(([, s]) => s.status === "approved").map(([id]) => id);
+      return Response.json({ keep: data.keep || {}, user, subs });
     }
     if (path === "/ask") {
       // test the mentor without Telegram (same key as /update); does not save to the chat history
@@ -216,7 +285,14 @@ export default {
         return out ? Response.json(out) : new Response("ok");
       }
       const m = u.message;
-      if (!m || !m.text || String(m.chat.id) !== String(env.CHAT_ID) || m.text.trim() === "/start") return new Response("ok");
+      if (!m || !m.text) return new Response("ok");
+      if (String(m.chat.id) !== String(env.CHAT_ID)) {
+        if (m.chat.type !== "private") return new Response("ok");
+        return Response.json({ method: "sendMessage", chat_id: m.chat.id, text: await memberMessage(m, env) });
+      }
+      if (m.text.trim() === "/start") return new Response("ok");
+      const cmd = await ownerCommand(m.text, env);
+      if (cmd) return Response.json({ method: "sendMessage", chat_id: m.chat.id, text: cmd });
       const data = JSON.parse((await env.KV.get("answers")) || "null");
       if (!data) return Response.json({ method: "sendMessage", chat_id: m.chat.id, text: "I'm warming up. Ask me again after the next 5-minute candle closes." });
       const user = JSON.parse((await env.KV.get("user")) || "{}");

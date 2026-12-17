@@ -540,9 +540,12 @@ def send_photo(png, caption, chat_id=None):
         return json.load(r).get("ok")
 
 
+MEMBERS = []   # approved members (chat ids), read from the reply helper each run
+
+
 def brief_chats():
-    """Who gets the brief: you, plus BRIEF_CHATS (comma-separated chat ids)."""
-    ids = [os.environ.get("TELEGRAM_CHAT_ID")] + [x.strip() for x in os.environ.get("BRIEF_CHATS", "").split(",")]
+    """Who gets the brief: you, the members you approved in Telegram, plus BRIEF_CHATS (comma-separated chat ids)."""
+    ids = [os.environ.get("TELEGRAM_CHAT_ID")] + [str(x) for x in MEMBERS] + [x.strip() for x in os.environ.get("BRIEF_CHATS", "").split(",")]
     return [x for i, x in enumerate(ids) if x and x not in ids[:i]]
 
 
@@ -562,9 +565,12 @@ def send_card(ctx, c5, days, title, caption, fallback, chats=None):
                 n += 1
                 continue
         except Exception as e:
-            print("photo failed:", e)
-        tg("sendMessage", text=fallback, parse_mode="HTML", disable_web_page_preview=True, **({"chat_id": chat} if chat else {}))
-        n += 1
+            print("photo failed:", type(e).__name__)
+        try:   # a member who blocked the bot must never stop the others
+            tg("sendMessage", text=fallback, parse_mode="HTML", disable_web_page_preview=True, **({"chat_id": chat} if chat else {}))
+            n += 1
+        except Exception as e:
+            print("brief not delivered to one chat:", type(e).__name__)
     return n
 
 
@@ -662,6 +668,7 @@ def main():
     # what was already sent lives with the reply helper too, so a repeated or overlapping run never sends twice
     remote = helper("/state") if not os.environ.get("DRY_RUN") else None
     keep = (remote or {}).get("keep") or {}
+    MEMBERS[:] = (remote or {}).get("subs") or []
     if keep.get("rev", -1) >= state.get("rev", -1):
         state["cards"] = keep.get("cards", state.get("cards", {}))
         state["ct_sent"] = keep.get("ct_sent", state.get("ct_sent", []))
