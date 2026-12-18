@@ -549,6 +549,7 @@ def send(text, html=False):
 
 
 BRIEF_AT = (12, 0)   # IST: the daily brief goes out at the first run after this time, once a trading day
+TD_GAP = 30 * 60000   # at most one top-down update per 30 minutes
 
 
 def send_photo(png, caption, chat_id=None):
@@ -785,6 +786,9 @@ def main():
         # top-down (Dec 17, trader): a note whenever the higher-timeframe picture or the level to wait for changes
         try:
             td = topdown(ctx, c5[-1].t + 300000, c5[-1].c)
+            # Dec 18: compare as saved (JSON turns tuples into lists): the raw signature never matched the saved one,
+            # so a "Top-down changed" note went out every run
+            td["sig"] = json.loads(json.dumps(td["sig"]))
             days = candles_1d(state)
             now_ist = datetime.fromtimestamp((c5[-1].t + 300000) / 1000, IST)
             today = now_ist.strftime("%Y-%m-%d")
@@ -794,12 +798,13 @@ def main():
                                   brief_card(b, c5[-1].c, c5[-1].t + 300000), brief_chats())
                 state["brief_day"] = today
                 state["td_sig"] = td["sig"]   # the brief already shows the picture
-            if td["sig"] != state.get("td_sig"):
+            if td["sig"] != state.get("td_sig") and c5[-1].t + 300000 - state.get("td_at", 0) >= TD_GAP:
                 f = td["favour"]
                 cap = (f"🧭 <b>Top-down changed</b>\n{'🟢' if f == 1 else '🔴' if f == -1 else '⚪'} "
                        f"{brief(ctx, c5[-1].t + 300000, c5[-1].c, days)['plan']}")
                 sent += send_card(ctx, c5, days, "TOP-DOWN UPDATE", cap, td_card(td, c5[-1].c, c5[-1].t + 300000))
                 state["td_sig"] = td["sig"]
+                state["td_at"] = c5[-1].t + 300000
             state["td"] = td["lines"]
         except Exception as e:   # the top-down note must never stop the alerts
             print("top-down skipped:", e)
