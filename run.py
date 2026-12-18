@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from engine import Context, Candle, Engine, Settings, topdown, brief
 from cards import Cards, tg
 import watch
+import obob
 
 SYMBOL = "XAUUSD"
 # timeframe -> minutes. Every timeframe is built from the same 5m candles, so one data request per run is enough.
@@ -580,6 +581,15 @@ def brief_chats():
     return [x for i, x in enumerate(ids) if x and x not in ids[:i]]
 
 
+def send_all(text):
+    """A market read for you and every approved member (like the brief)."""
+    for chat in brief_chats():
+        try:   # a member who blocked the bot must never stop the others
+            tg("sendMessage", text=text, **({"chat_id": chat} if chat else {}))
+        except Exception as e:
+            print("read not delivered to one chat:", type(e).__name__)
+
+
 def send_card(ctx, c5, days, title, caption, fallback, chats=None):
     """The image card (cardimg.py) with a caption; the text card if drawing fails."""
     t, p = c5[-1].t + 300000, c5[-1].c
@@ -824,6 +834,11 @@ def main():
             sent += watch.run(c5, ct_sent, send, fmt, hhmm)
         except Exception as e:   # the watch list must never stop the alerts
             print("watch list skipped:", e)
+        try:   # OB formed from an OB (trader, Dec 18): a market read for everyone, in a trade or not
+            sent += obob.run(c5, ctx.zones if ctx else [], state, send_all, fmt, hhmm,
+                             [c for c in cards.cards.values() if c["stage"] == "entry"])
+        except Exception as e:   # the read must never stop the alerts
+            print("OB-from-OB read skipped:", e)
         ct_sent = [k for k in ct_sent if k.startswith("m|")][-60:] + [k for k in ct_sent if not k.startswith("m|")][-80:]
         state["cards"], state["ct_sent"] = cards.cards, ct_sent
         state["rev"] = state.get("rev", 0) + 1

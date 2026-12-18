@@ -275,6 +275,7 @@ class Cards:
         side, opp = ("buy", "sell") if d == 1 else ("sell", "buy")
         hi, lo = ("high", "low") if d == 1 else ("low", "high")
         say = lambda end, logtxt, msg: (c["log"].append([end, logtxt]), mine and self._ping(c, msg))
+        note = lambda end, logtxt, msg: c["log"].append([end, logtxt])   # obob.py sends the OB-from-an-OB read
         for st in sorted(bars):
             O, H, L, Cl = bars[st]
             o, h, l, cl, end = (O, H, L, Cl, st + ms) if d == 1 else (-O, -L, -H, -Cl, st + ms)
@@ -305,7 +306,7 @@ class Cards:
                     ob["done"] = True                            # traded through: that OB is gone
                 elif not ob.get("idmT") and h > ob["idm"]:
                     ob["idmT"], ob["done"] = end, True
-                    say(end, f"⚠️ OB from an OB mitigated: IDM {fmt(d * ob['idm'])} taken, price in the {opp} OB",
+                    note(end, f"⚠️ OB from an OB mitigated: IDM {fmt(d * ob['idm'])} taken, price in the {opp} OB",
                         f"⚠️ {label(c)} · {hhmm(end)}: the {opp}ers are taking over\n"
                         f"The {c['tf']} {opp} OB {fmt(d * ob['lo'] if d == 1 else d * ob['hi'])}–{fmt(d * ob['hi'] if d == 1 else d * ob['lo'])} "
                         f"({hhmm(ob['t'])}), formed from the {ob['from']}, just had its IDM {fmt(d * ob['idm'])} ({hhmm(ob['idmAt'])}) "
@@ -321,7 +322,7 @@ class Cards:
                         tf_, ze, zs, zt = m["htf"]
                         frm = f"{tf_} {opp} zone {fmt(min(ze, zs))}–{fmt(max(ze, zs))} (reached {hhmm(zt)})"
                         m["ob"] = {"t": lh[0], "hi": lh[1], "lo": lh[2], "idm": idm[0], "idmAt": idm[1], "from": frm}
-                        say(end, f"🧠 {opp.capitalize()} OB formed from the {tf_} {opp} zone: OB {hhmm(lh[0])}, IDM {fmt(d * idm[0])}",
+                        note(end, f"🧠 {opp.capitalize()} OB formed from the {tf_} {opp} zone: OB {hhmm(lh[0])}, IDM {fmt(d * idm[0])}",
                             f"🧠 Market read · {label(c)} · {hhmm(end)}\n"
                             f"Price reached the {frm} and could not make a new {hi} above {fmt(d * m['P'])} "
                             f"(only {fmt(d * lh[1])} at {hhmm(lh[0])}). A {c['tf']} body just closed {'below' if d == 1 else 'above'} "
