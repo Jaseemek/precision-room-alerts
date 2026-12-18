@@ -16,6 +16,9 @@ IST = timezone(timedelta(hours=5, minutes=30))
 OPEN = ("ready", "entry")
 KEEP_MS = 3 * 86400000        # forget closed cards after 3 days
 EXPIRE_MS = 24 * 3600000      # a ready setup whose entry never comes is dropped after 24 hours
+TF_MS = {"5m": 300000, "15m": 900000, "1H": 3600000, "4H": 14400000}
+MANAGE = True                 # Dec 18 (trader): trail / exit alerts for a trade in progress
+MANAGE_MIN_R = 1.0            # the trade must have run this many R before a correction counts
 
 
 def fmt(p):
@@ -231,11 +234,75 @@ class Cards:
                     c["half"] = True
                     c["log"].append([end, "🔔 Halfway to TP"])
                     self._ping(c, f"🔔 Your {label(c)} is halfway to TP ({fmt((c['entry'] + c['tp']) / 2)}). TP {fmt(c['tp'])} · SL {fmt(c['sl'])}.")
+            if MANAGE and c["stage"] == "entry":
+                self.manage(c, c5, now)
             c["chk"] = max(c["chk"], now)
             if c["stage"] == "ready" and now - c["created"] > EXPIRE_MS:
                 c["stage"] = "expired"
                 c["log"].append([now, "⌛ Expired: price never came back to the entry"])
             self._edit(c)
+
+    def manage(self, c, c5, now):
+        """Dec 18 (trader): manage a trade in progress the way a trader reads it, on the trade's own timeframe.
+        After the trade ran MANAGE_MIN_R, price makes a high (buy space), corrects, and a candle body closes back
+        above the high of the candle that made the correction low: that low must hold if price wants to go higher,
+        so trail the SL below it. If price then cannot make a new high and a body closes below that low, the move
+        is over (it is turning into a sell): exit. A new high starts the reading again."""
+        ms, d = TF_MS.get(c["tf"], 900000), c["d"]
+        risk = abs(c["entry"] - c["sl"])
+        if not risk or not c.get("entry_t"):
+            return
+        m = c.setdefault("mg", {"chk": 0, "P": None, "C": None, "Ch": None, "conf": False, "trail": None})
+        bars = {}
+        for k in c5:
+            st = k.t // ms * ms
+            if st + ms > now or st + ms <= max(m["chk"], c["entry_t"]):
+                continue                      # only closed candles after the entry, not read before
+            b = bars.get(st)
+            bars[st] = [k.o, k.h, k.l, k.c] if b is None else [b[0], max(b[1], k.h), min(b[2], k.l), k.c]
+        if not bars:
+            return
+        e, mine = d * c["entry"], c.get("user") != "skip"
+        P, C, Ch, conf = m["P"], m["C"], m["Ch"], m["conf"]
+        for st in sorted(bars):
+            _, H, L, Cl = bars[st]
+            h, l, cl, end = (H, L, Cl, st + ms) if d == 1 else (-L, -H, -Cl, st + ms)
+            m["chk"] = end
+            if P is None or h > P:
+                P, C, Ch, conf = h, None, None, False          # a new high: the correction starts again
+                continue
+            if P - e < MANAGE_MIN_R * risk:
+                continue
+            if not conf:
+                if C is None or l < C:
+                    C, Ch = l, h                                # the correction's low and that candle's high
+                elif cl > Ch:
+                    conf = True                                 # price turned up again from C
+                    if C > d * c["sl"] and (m["trail"] is None or C > m["trail"]):
+                        m["trail"] = C
+                        lv, pk = d * C, d * P
+                        c["log"].append([end, f"🛡️ Trail SL to {fmt(lv)} (correction low)"])
+                        if mine:
+                            self._ping(c, f"🛡️ {label(c)}: price made a {'high' if d == 1 else 'low'} at {fmt(pk)}, corrected to "
+                                          f"{fmt(lv)} and is turning {'up' if d == 1 else 'down'} again · {hhmm(end)}\n"
+                                          f"Trail your SL to just {'below' if d == 1 else 'above'} {fmt(lv)}: that "
+                                          f"{'low' if d == 1 else 'high'} must hold if price wants to go "
+                                          f"{'higher' if d == 1 else 'lower'}. If a {c['tf']} body closes "
+                                          f"{'below' if d == 1 else 'above'} it, the move is over.")
+            elif cl < C:
+                got = round((cl - e) / risk, 1)
+                lv, pk, side = d * C, d * P, "sell" if d == 1 else "buy"
+                c["stage"] = "exit"
+                c["log"].append([end, f"🚪 Exit: no new {'high' if d == 1 else 'low'}, correction {'low' if d == 1 else 'high'} "
+                                      f"{fmt(lv)} broken ({got:+}R)"])
+                if mine:
+                    self._ping(c, f"🚪 Exit your {label(c)} now · {hhmm(end)}\n"
+                                  f"Price could not make a new {'high' if d == 1 else 'low'} above {fmt(pk)} and a {c['tf']} body "
+                                  f"closed {'below' if d == 1 else 'above'} the correction {'low' if d == 1 else 'high'} "
+                                  f"{fmt(lv)}: the {'buyers' if d == 1 else 'sellers'} are done and it is turning into a {side}.\n"
+                                  f"Exit here: {got:+}R. Don't wait for the SL; watch for a {side} setup from here.")
+                break
+        m.update(P=P, C=C, Ch=Ch, conf=conf)
 
     def prune(self, now):
         for i in [i for i, c in self.cards.items() if c["stage"] not in OPEN and now - c["created"] > KEEP_MS]:
