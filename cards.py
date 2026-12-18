@@ -19,6 +19,7 @@ EXPIRE_MS = 24 * 3600000      # a ready setup whose entry never comes is dropped
 TF_MS = {"5m": 300000, "15m": 900000, "1H": 3600000, "4H": 14400000}
 MANAGE = True                 # Dec 18 (trader): trail / exit alerts for a trade in progress
 MANAGE_MIN_R = 1.0            # the trade must have run this many R before a correction counts
+IMPULSE = 1.5                 # an impulsive candle: body at least this x the average body of the last 20
 
 
 def fmt(p):
@@ -243,66 +244,108 @@ class Cards:
             self._edit(c)
 
     def manage(self, c, c5, now):
-        """Dec 18 (trader): manage a trade in progress the way a trader reads it, on the trade's own timeframe.
-        After the trade ran MANAGE_MIN_R, price makes a high (buy space), corrects, and a candle body closes back
-        above the high of the candle that made the correction low: that low must hold if price wants to go higher,
-        so trail the SL below it. If price then cannot make a new high and a body closes below that low, the move
-        is over (it is turning into a sell): exit. A new high starts the reading again."""
+        """Trade management (trader, Dec 18), on the trade's own timeframe, buy space (sells mirrored).
+        Trail: after the trade has run MANAGE_MIN_R, price makes a high and corrects; a pullback inside the impulse is
+        not a correction to trail. Only once price leaves the correction low with an impulsive candle (body at least
+        IMPULSE x the average body of the last 20 candles, closing above the high of the candle that made the low) is
+        that low the one to keep: trail the SL below it. The trailed SL is hit when price trades below it.
+        OB from an OB: once price has reached an opposite higher-timeframe zone (1H / 4H / daily) during the trade and
+        cannot make a new high, a body close below the correction low is a BOS the other way: the highest candle since
+        that low is a sell OB formed from the sell zone, and the highest high after it up to the BOS is its IDM. If
+        price takes that IDM and comes back into the OB, the sellers take over (Dec 18 01:30 OB, IDM 02:00, 07:15)."""
         ms, d = TF_MS.get(c["tf"], 900000), c["d"]
         risk = abs(c["entry"] - c["sl"])
         if not risk or not c.get("entry_t"):
             return
-        m = c.setdefault("mg", {"chk": 0, "P": None, "C": None, "Ch": None, "conf": False, "trail": None})
+        m = c.setdefault("mg", {})
+        for k0, v0 in (("chk", 0), ("P", None), ("C", None), ("Ct", None), ("Ch", None), ("trail", None),
+                       ("bodies", []), ("ob", None), ("htf", None), ("K", None), ("LH", None)):
+            m.setdefault(k0, v0)
         bars = {}
+        start = max(m["chk"], c["entry_t"])
         for k in c5:
             st = k.t // ms * ms
-            if st + ms > now or st + ms <= max(m["chk"], c["entry_t"]):
-                continue                      # only closed candles after the entry, not read before
+            if st + ms > now or st + ms <= start - (0 if m["bodies"] else 20 * ms):
+                continue
             b = bars.get(st)
             bars[st] = [k.o, k.h, k.l, k.c] if b is None else [b[0], max(b[1], k.h), min(b[2], k.l), k.c]
         if not bars:
             return
-        e, mine = d * c["entry"], c.get("user") != "skip"
-        P, C, Ch, conf = m["P"], m["C"], m["Ch"], m["conf"]
+        e, mine, R = d * c["entry"], c.get("user") != "skip", lambda x: round((x - d * c["entry"]) / risk, 1)
+        side, opp = ("buy", "sell") if d == 1 else ("sell", "buy")
+        hi, lo = ("high", "low") if d == 1 else ("low", "high")
+        say = lambda end, logtxt, msg: (c["log"].append([end, logtxt]), mine and self._ping(c, msg))
         for st in sorted(bars):
-            _, H, L, Cl = bars[st]
-            h, l, cl, end = (H, L, Cl, st + ms) if d == 1 else (-L, -H, -Cl, st + ms)
+            O, H, L, Cl = bars[st]
+            o, h, l, cl, end = (O, H, L, Cl, st + ms) if d == 1 else (-O, -L, -H, -Cl, st + ms)
+            avg = sum(m["bodies"]) / len(m["bodies"]) if m["bodies"] else None
+            m["bodies"] = (m["bodies"] + [abs(Cl - O)])[-20:]
+            if end <= start:
+                continue                                        # history for the average body only
             m["chk"] = end
-            if P is None or h > P:
-                P, C, Ch, conf = h, None, None, False          # a new high: the correction starts again
-                continue
-            if P - e < MANAGE_MIN_R * risk:
-                continue
-            if not conf:
-                if C is None or l < C:
-                    C, Ch = l, h                                # the correction's low and that candle's high
-                elif cl > Ch:
-                    conf = True                                 # price turned up again from C
-                    if C > d * c["sl"] and (m["trail"] is None or C > m["trail"]):
-                        m["trail"] = C
-                        lv, pk = d * C, d * P
-                        c["log"].append([end, f"🛡️ Trail SL to {fmt(lv)} (correction low)"])
-                        if mine:
-                            self._ping(c, f"🛡️ {label(c)}: price made a {'high' if d == 1 else 'low'} at {fmt(pk)}, corrected to "
-                                          f"{fmt(lv)} and is turning {'up' if d == 1 else 'down'} again · {hhmm(end)}\n"
-                                          f"Trail your SL to just {'below' if d == 1 else 'above'} {fmt(lv)}: that "
-                                          f"{'low' if d == 1 else 'high'} must hold if price wants to go "
-                                          f"{'higher' if d == 1 else 'lower'}. If a {c['tf']} body closes "
-                                          f"{'below' if d == 1 else 'above'} it, the move is over.")
-            elif cl < C:
-                got = round((cl - e) / risk, 1)
-                lv, pk, side = d * C, d * P, "sell" if d == 1 else "buy"
+            # the trailed SL first
+            if m["trail"] is not None and l <= m["trail"]:
+                lv = d * m["trail"]
                 c["stage"] = "exit"
-                c["log"].append([end, f"🚪 Exit: no new {'high' if d == 1 else 'low'}, correction {'low' if d == 1 else 'high'} "
-                                      f"{fmt(lv)} broken ({got:+}R)"])
-                if mine:
-                    self._ping(c, f"🚪 Exit your {label(c)} now · {hhmm(end)}\n"
-                                  f"Price could not make a new {'high' if d == 1 else 'low'} above {fmt(pk)} and a {c['tf']} body "
-                                  f"closed {'below' if d == 1 else 'above'} the correction {'low' if d == 1 else 'high'} "
-                                  f"{fmt(lv)}: the {'buyers' if d == 1 else 'sellers'} are done and it is turning into a {side}.\n"
-                                  f"Exit here: {got:+}R. Don't wait for the SL; watch for a {side} setup from here.")
+                say(end, f"🛡️ Trailed SL {fmt(lv)} hit ({R(m['trail']):+}R)",
+                    f"🛡️ Your trailed SL on the {label(c)} is hit · {hhmm(end)}\n"
+                    f"Price traded {'below' if d == 1 else 'above'} the correction {lo} {fmt(lv)}: {R(m['trail']):+}R kept.")
                 break
-        m.update(P=P, C=C, Ch=Ch, conf=conf)
+            # an opposite higher-timeframe zone that price reached during the trade (where the OB can form from)
+            for z in getattr(self, "zones", []):
+                if z["d"] == -d and z["tf"] in ("1H", "4H", "1D") and c["entry_t"] < z["t"] <= end and m["htf"] is None:
+                    m["htf"] = [z["tf"], z["entry"], z["sl"], z["t"]]
+            if m["P"] is None or h > m["P"]:
+                m.update(P=h, C=None, Ct=None, Ch=None, K=None, LH=None, ob=None)   # a new high: start again
+                continue
+            ob = m["ob"]
+            if ob and not ob.get("done"):
+                # the sell OB formed from the sell zone: its IDM taken and price back in it -> the sellers take over
+                if h > ob["hi"] or cl > ob["hi"]:
+                    ob["done"] = True                            # traded through: that OB is gone
+                elif not ob.get("idmT") and h > ob["idm"]:
+                    ob["idmT"], ob["done"] = end, True
+                    say(end, f"⚠️ OB from an OB mitigated: IDM {fmt(d * ob['idm'])} taken, price in the {opp} OB",
+                        f"⚠️ {label(c)} · {hhmm(end)}: the {opp}ers are taking over\n"
+                        f"The {c['tf']} {opp} OB {fmt(d * ob['lo'] if d == 1 else d * ob['hi'])}–{fmt(d * ob['hi'] if d == 1 else d * ob['lo'])} "
+                        f"({hhmm(ob['t'])}), formed from the {ob['from']}, just had its IDM {fmt(d * ob['idm'])} ({hhmm(ob['idmAt'])}) "
+                        f"taken and price is back in it. This is where price turns {'down' if d == 1 else 'up'}.\n"
+                        f"Protect your {side} now ({R(cl):+}R at this close) and look for {opp} setups from here.")
+            if m["C"] is None or l < m["C"]:
+                m.update(C=l, Ct=st, Ch=h)
+                if m["K"] is not None and m["LH"] is not None and cl < m["K"] and m["ob"] is None and m["htf"]:
+                    # BOS the other way: a body closed past the first correction low without a new high
+                    lh = m["LH"]
+                    idm = max(m.get("afterLH", []), key=lambda x: x[0], default=None)
+                    if idm is not None:
+                        tf_, ze, zs, zt = m["htf"]
+                        frm = f"{tf_} {opp} zone {fmt(min(ze, zs))}–{fmt(max(ze, zs))} (reached {hhmm(zt)})"
+                        m["ob"] = {"t": lh[0], "hi": lh[1], "lo": lh[2], "idm": idm[0], "idmAt": idm[1], "from": frm}
+                        say(end, f"🧠 {opp.capitalize()} OB formed from the {tf_} {opp} zone: OB {hhmm(lh[0])}, IDM {fmt(d * idm[0])}",
+                            f"🧠 Market read · {label(c)} · {hhmm(end)}\n"
+                            f"Price reached the {frm} and could not make a new {hi} above {fmt(d * m['P'])} "
+                            f"(only {fmt(d * lh[1])} at {hhmm(lh[0])}). A {c['tf']} body just closed {'below' if d == 1 else 'above'} "
+                            f"the correction {lo} {fmt(d * m['K'])}: that is a BOS the other way.\n"
+                            f"So a {opp} OB formed from that zone: OB {hhmm(lh[0])} "
+                            f"{fmt(min(d * lh[1], d * lh[2]))}–{fmt(max(d * lh[1], d * lh[2]))}, IDM {fmt(d * idm[0])} ({hhmm(idm[1])}).\n"
+                            f"Your {side} is still on. If price takes that IDM and comes back into the OB, the {opp}ers take over.")
+                continue
+            if m["K"] is None and cl > m["Ch"]:
+                m.update(K=m["C"])                               # the first correction low: price bounced from it
+            if m["K"] is not None and (m["LH"] is None or h > m["LH"][1]) and m["ob"] is None:
+                m["LH"], m["afterLH"] = [st, h, l], []           # the lower high (its candle is the OB candle)
+            elif m["LH"] is not None and m["ob"] is None:
+                m["afterLH"] = m.get("afterLH", []) + [[h, st]]  # highs after it: the highest is its IDM
+            # leaving the correction low with an impulsive candle: that low is the one to keep (trail)
+            if (m["P"] - e >= MANAGE_MIN_R * risk and avg and cl - o >= IMPULSE * avg and cl > m["Ch"]
+                    and m["C"] > d * c["sl"] and (m["trail"] is None or m["C"] > m["trail"])):
+                m["trail"] = m["C"]
+                lv = d * m["C"]
+                say(end, f"🛡️ Trail SL below {fmt(lv)} (correction {lo}, impulse away from it)",
+                    f"🛡️ {label(c)} · {hhmm(end)}\nPrice corrected to {fmt(lv)} and is now moving away from it "
+                    f"impulsively. Place your SL just {'below' if d == 1 else 'above'} {fmt(lv)} ({R(m['C']):+}R locked): "
+                    f"that {lo} must hold if price wants to go {'higher' if d == 1 else 'lower'}.")
+        m["bodies"] = m["bodies"][-20:]
 
     def prune(self, now):
         for i in [i for i, c in self.cards.items() if c["stage"] not in OPEN and now - c["created"] > KEEP_MS]:

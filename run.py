@@ -816,6 +816,7 @@ def main():
                 if blk:
                     cards.cancel(c, blk[1], now)
     if c5:
+        cards.zones = ctx.zones if ctx else []   # trade management: the zones price reached (OB from an OB)
         cards.track(c5)
         cards.prune(c5[-1].t + 300000)
         # OBs from the chart (watch.json) that the bot's own feed did not form (trader, Dec 16)
