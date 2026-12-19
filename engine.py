@@ -1659,6 +1659,55 @@ class Context:
 TD_ORIGIN_DAYS = 10 * 24 * 3600 * 1000   # a 4H / daily zone price reached counts as "coming from" for this long, unless broken
 
 
+def story(ctx, t, price, stories):
+    """Dec 19 (trader): read it as one chain, like a trader: the 4H / daily zone price mitigated, the 1H OB that formed
+    inside that mitigation, the 15m OB inside the 1H one, and where price is moving from now. Plain sentences, or []."""
+    if not stories or price is None:
+        return []
+    lo_hi = lambda z: (min(z["entry"], z["sl"]), max(z["entry"], z["sl"]))
+    nm = lambda z: f"{z['tf']} {'buy' if z['d'] == 1 else 'sell'} {'OB' if z['kind'] == 'order block' else 'order flow'}"
+    base = min(stories.values(), key=lambda z: CTX_TFS[z["tf"]])        # the lowest higher-timeframe zone (4H before daily)
+    d = base["d"]
+    up = d == 1
+    blo, bhi = lo_hi(base)
+    pad = (bhi - blo) * 0.25
+
+    def inside(tf, lo, hi, after):
+        """the OB of this side on tf, still holding, that formed in or at the edge of lo-hi after 'after' (the origin of the move: deepest)"""
+        c = [z for z in ctx.ob_info(d, t) if z["tf"] == tf and z["t"] >= after and z["lo"] <= hi + pad and z["hi"] >= lo - pad]
+        if not c:
+            return None
+        return min(c, key=lambda z: z["lo"]) if up else max(c, key=lambda z: z["hi"])
+
+    h1 = inside("1H", blo, bhi, base["t"])
+    m15 = inside("15m", h1["lo"], h1["hi"], base["t"]) if h1 else None
+    side, word = ("buy", "up") if up else ("sell", "down")
+    out = [f"Price mitigated the {nm(base)} {_fmt(blo)}–{_fmt(bhi)} ({_hm(base['t'])})."]
+    other = [z for tf, z in stories.items() if z is not base and z["d"] == d]
+    if other:
+        o = other[0]
+        out[-1] = out[-1][:-1] + f", which sits in the {nm(o)} {_fmt(lo_hi(o)[0])}–{_fmt(lo_hi(o)[1])}."
+    last = None
+    if h1:
+        out.append(f"Inside that mitigation a 1H {side} OB formed, {_fmt(h1['lo'])}–{_fmt(h1['hi'])} (BOS {_hm(h1['t'])})"
+                   + (f", with a 15m {side} OB {_fmt(m15['lo'])}–{_fmt(m15['hi'])} at its {'bottom' if up else 'top'}." if m15 else "."))
+        last = h1
+    zl, zh = (last["lo"], last["hi"]) if last else (blo, bhi)
+    name = "1H OB" if last else base["tf"] + " zone"
+    if zl <= price <= zh:
+        out.append(f"Price is in that {name} now.")
+    elif (price > zh) if up else (price < zl):
+        out.append(f"Price is moving {word} from that {name}.")
+    else:
+        out.append(f"Price is {'below' if up else 'above'} that {name}: it has not held.")
+        return out
+    keep = zl if up else zh
+    tg = base.get("tg")
+    out.append(f"So the {side}ers are in control while {_fmt(keep)} holds"
+               + (f"; the {base['tf']} target is {_fmt(tg)}." if tg is not None and not (base.get('hit') and base['hit'] <= t) else "."))
+    return out
+
+
 def topdown(ctx, t, price):
     """The picture a trader writes down before looking for an entry: {'lines': [...], 'sig': ..., 'favour': d or 0, 'wait': level}."""
     E = ctx.engines
@@ -1741,9 +1790,32 @@ def topdown(ctx, t, price):
     else:
         plan = "No higher-timeframe zone in play: follow the 15m structure."
     lines.append("Plan: " + plan)
+    tale = story(ctx, t, price, stories)
+    if tale and tale[-1].startswith("So the"):
+        d = 1 if "buyers" in tale[-1] else -1
+        opp = [z for z in ctx.ob_info(-d, t, None) if z["tf"] == "1H" and ((z["lo"] > price) if d == 1 else (z["hi"] < price))]
+        w = next((w for w in walls if w["d"] == d), None)
+        if w and wait and wait[0] == d:   # the OB that sets the wait level (rule 9.7), named as it is
+            inn = f" inside the 1H {'sell' if d == 1 else 'buy'} OB {_fmt(w['h1'][0])}–{_fmt(w['h1'][1])}" if w["h1"] else ""
+            tale.append(f"On the way {'up' if d == 1 else 'down'}, the 15m {'sell' if d == 1 else 'buy'} OB {_fmt(w['lo'])}–{_fmt(w['hi'])}{inn} "
+                        f"stands in the way: {'buying' if d == 1 else 'selling'} straight from here is risky until price trades "
+                        f"{'above' if d == 1 else 'below'} {_fmt(wait[1])}.")
+            opp = []
+        if opp:
+            z = min(opp, key=lambda z: z["lo"]) if d == 1 else max(opp, key=lambda z: z["hi"])
+            s2 = (f"On the way {'up' if d == 1 else 'down'}, the 1H {'sell' if d == 1 else 'buy'} OB {_fmt(z['lo'])}–{_fmt(z['hi'])} "
+                  f"stands in the way")
+            if wait and wait[0] == d:
+                s2 += (f": {'buying' if d == 1 else 'selling'} straight from here is risky until price trades "
+                       f"{'above' if d == 1 else 'below'} {_fmt(wait[1])}.")
+            else:
+                s2 += ": expect a reaction there."
+            tale.append(s2)
+    if tale:
+        lines.insert(0, "Story: " + " ".join(tale))
     sig = (favour, round(wait[1], 1) if wait else None,
            tuple(sorted((tf, z["d"], round(z["entry"], 1)) for tf, z in stories.items())))
-    return {"lines": lines, "sig": list(sig), "favour": favour, "wait": wait, "rows": rows, "walls": walls,
+    return {"lines": lines, "sig": list(sig), "favour": favour, "wait": wait, "rows": rows, "walls": walls, "story": tale,
             "split": len(sides) == 2, "from": [z["tf"] for z in sorted(stories.values(), key=lambda z: -CTX_TFS[z["tf"]])]}
 
 

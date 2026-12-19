@@ -9,6 +9,7 @@ Environment:
 
 Run every few minutes (GitHub Actions does this, see .github/workflows/alerts.yml).
 """
+import html
 import json
 import re
 import os
@@ -651,6 +652,8 @@ def td_card(td, price, t):
     trend = lambda d: "🟢 Bullish" if d == 1 else "🔴 Bearish"
     side = lambda d: "buy" if d == 1 else "sell"
     out = [f"🧭 <b>TOP-DOWN · XAUUSD</b>", f"<code>{fmt(price)}</code>  ·  {hhmm(t)} IST", ""]
+    if td.get("story"):   # Dec 19 (trader): the chain in plain words first
+        out += ["<blockquote>📖 " + html.escape(" ".join(td["story"])) + "</blockquote>", ""]
     for r in td["rows"]:
         name = {"1D": "DAILY", "15m": "15M"}.get(r["tf"], r["tf"])
         if "zone" not in r:
