@@ -410,6 +410,8 @@ TAKE_AFTER_BOS = 1     # Dec 16 (trader): a newer OB takes over only once the ol
 OF_EXT = 1             # Nov 11: the A -> B move must first take an earlier low / high (external liquidity)
 OF_WEAK = 1            # Nov 11: also need weak (no-strength) liquidity beyond B (1 any, 2 the nearest)
 OF_FVG_FILL = 2        # Nov 11 (trader): an order flow whose C filled the move's FVG is not rule 3.9 liquidity (on, Dec 16)
+INFO_LATE = True       # Dec 19: a wall scout whose BOS came before the strong break counts once the move breaks it
+INFO_OB = True         # rule 9.7 (Dec 19): record every OB at its BOS (independent scouts), not only the one the main OB follows
 GUARD_EXT_FVG = True   # rule 8.7b (Dec 16, trader): filling the extreme OB's FVG (OB held) ends the counter guard
 OB_CORR_PULL = True   # rule 3.14 (Dec 16, trader): if that candle closed back against the move (made the extreme first, then pulled back), its pullback is the IDM (Dec 16 15m 07:15 sell OB 06:30)
 OF_ENTRY_BREAK = 0   # rule 3b.9: order flow entry at B, the broken level (Dec 16, trader: Nov 23, Nov 30, Dec 16 trades; 12 weeks +40R -> +72R). 1 = at the break candle at once, 2 = a limit at its close
@@ -485,6 +487,8 @@ class Engine:
         self.obIdm = {1: [], -1: []}            # IDMs (buy space) of OBs that made their BOS
         self.obs = {1: [], -1: []}              # ob_multi: every live OB per side
         self.obScout = {1: Setup("order block"), -1: Setup("order block")}
+        # rule 9.7 (Dec 19): every OB is followed on its own, like the chart's info scouts, only to record it at its BOS
+        self.infoOB, self.infoScout = {1: [], -1: []}, {1: Setup("order block"), -1: Setup("order block")}
         """htf_breaks: list of (htf_close_time, bullBreakT, bearBreakT) from the higher timeframe, oldest first.
         Pass None when this timeframe has no higher-timeframe check (15m and above)."""
         self.s = settings or Settings()
@@ -586,7 +590,12 @@ class Engine:
                 s.corrLow, s.corrBar = l, i
                 s._legOn = False
         elif s.state == 2:
-            if c > s.moveHi and self.s.ob_strong and not s.strong:
+            if c > s.moveHi and self.s.ob_strong and not s.strong and getattr(s, "_info", False) and INFO_LATE:
+                # Dec 19 (wall scouts only): the BOS came before the move broke the previous high; it counts once the
+                # move breaks it, before the IDM (1H Dec 17: BOS 04:30 close 3,661.20, strong level 3,670.65 broken 07:30)
+                self._ob_bos(s, d, i, h, False)
+                s._weakBos, s._bosNow = True, False
+            elif c > s.moveHi and self.s.ob_strong and not s.strong:
                 # Dec 15: the OB's move never broke the previous high / low: a weak high / low, only liquidity
                 s.state = 0
             elif (c > s.moveHi and self.s.ob_corr_sep == 2 and s.corrBar == s.moveBar
@@ -970,6 +979,7 @@ class Engine:
         self.extOB = {}
         self.guardTgt = {}          # rule 8.7b: d -> [extreme OB stop side (buy space), FVG fill level (buy space), since]
         self.readyOB = []
+        self.obsInfo = []     # Dec 19: every other OB at its BOS (wall scouts): shown, not blocking (12 weeks: blocking with them -7 to -9R)
         self.obsFormed = []   # rule 9.7: (close_t, d, low, high) of every OB when its BOS is made
         self.guardSpans = []     # rule 8.7: [from, to, g, ctX, close, level]   # rule 8.6b: [from, to, dir] while a local counter-trade confirmation stands
         for i, k in enumerate(candles):
@@ -1139,6 +1149,23 @@ class Engine:
                 self._step_ob(m, d, *a)
                 if self.s.ob_takeover:
                     self._step_candidate(m, cand, d, waiting, a)
+            if INFO_OB:   # Dec 19 (trader, 1H chart): the OB at the Dec 16 23:30 low was missed while the main OB followed a later one
+                for d, a in ((1, argsB), (-1, argsS)):
+                    lst = self.infoOB[d]
+                    for x in lst:
+                        self._step_ob(x, d, *a[:-1], False)
+                    sc = self.infoScout[d]
+                    sc._info = True
+                    self._step_ob(sc, d, *a[:-1], False)
+                    if sc.state >= 1:
+                        lst.append(sc)
+                        self.infoScout[d] = Setup("order block")
+                    for x in lst:
+                        weak = getattr(x, "_weakBos", False)
+                        if x.state == 3 and ((x._bosNow and not weak) or (weak and x.strong)):
+                            x._weakBos = False
+                            self.obsInfo.append((close_t, d, min(d * x.top, d * x.bot), max(d * x.top, d * x.bot)))
+                    self.infoOB[d] = [x for x in lst if 1 <= x.state <= 3][-8:]
             if self.s.of_ob_idm and not self.s.ob_multi:
                 for d, a in ((1, argsB), (-1, argsS)):
                     lst = self.shadow[d]
@@ -1438,11 +1465,13 @@ class Context:
         # rule 9.7: OBs on 15m and 1H, with when a wick or a body first traded past their far edge
         self.obz = []
         for tf in ("15m", "1H"):
-            for (t, d, lo, hi) in getattr(engines.get(tf), "obsFormed", []) if tf in engines else []:
-                i = bisect.bisect_left(T, t)
-                broken = next((k.t + 300000 for k in c5[i:] if (k.h > hi if d == -1 else k.l < lo)
-                               or k.t - t > BLOCK_DAYS), None)
-                self.obz.append(dict(tf=tf, t=t, d=d, lo=lo, hi=hi, broken=broken))
+            e = engines.get(tf)
+            for info, rows in ((False, getattr(e, "obsFormed", [])), (True, getattr(e, "obsInfo", []))) if e else ():
+                for (t, d, lo, hi) in rows:
+                    i = bisect.bisect_left(T, t)
+                    broken = next((k.t + 300000 for k in c5[i:] if (k.h > hi if d == -1 else k.l < lo)
+                                   or k.t - t > BLOCK_DAYS), None)
+                    self.obz.append(dict(tf=tf, t=t, d=d, lo=lo, hi=hi, broken=broken, info=info))
 
     def trend(self, t):
         e = self.engines.get(TREND_TF)
@@ -1525,13 +1554,27 @@ class Context:
         """Rule 9.7: the OB the other way that stands in the way of a d setup at t, or None."""
         if not BLOCK_OB or tf not in BLOCK_TFS:
             return None
-        live = lambda z: z["d"] == -d and z["t"] <= t and t - z["t"] <= BLOCK_DAYS and (z["broken"] is None or z["broken"] > t)
+        live = lambda z: z["d"] == -d and z["t"] <= t and t - z["t"] <= BLOCK_DAYS and (z["broken"] is None or z["broken"] > t) and not z.get("info")
         h1 = [z for z in self.obz if z["tf"] == "1H" and live(z)]
         if BLOCK_OB == 1:
             return min(h1, key=lambda z: z["hi"] if d == 1 else -z["lo"], default=None)
         m15 = [dict(z, h1=h) for z in self.obz if z["tf"] == "15m" and live(z)
                for h in h1 if z["lo"] <= h["hi"] and z["hi"] >= h["lo"]]
         return min(m15, key=lambda z: z["hi"] if d == 1 else -z["lo"], default=None)
+
+    def ob_info(self, d, t, price=None):
+        """Dec 19: the 15m / 1H OBs of direction d formed in the last 5 days and not broken at t, from all scouts
+        (the chart's 'OB holds' boxes). Information only: rule 9.7 blocks on the main OBs (obsFormed)."""
+        seen, out = set(), []
+        for z in sorted(self.obz, key=lambda z: -z["t"]):
+            k = (z["tf"], round(z["lo"], 1), round(z["hi"], 1))
+            if z["d"] != d or z["t"] > t or t - z["t"] > BLOCK_DAYS or (z["broken"] is not None and z["broken"] <= t) or k in seen:
+                continue
+            if price is not None and (z["lo"] > price if d == 1 else z["hi"] < price):
+                continue
+            seen.add(k)
+            out.append(z)
+        return out
 
     def ob_block(self, tf, d, t, counter=False):
         w = self.ob_wall(tf, d, t)
@@ -1655,6 +1698,12 @@ def topdown(ctx, t, price):
         s = f"{tf}: {st['trend']}"
         if st["ctPhase"] == 3 and st["ctDir"]:
             s += f" · counter {'buy' if st['ctDir'] == 1 else 'sell'} confirmed"
+        if tf == "1H" and price is not None:   # Dec 19 (trader): the 1H OBs that still hold, as the chart's 'OB holds' boxes
+            for d in (1, -1):
+                hold = [z for z in ctx.ob_info(d, t, price) if z["tf"] == "1H"]
+                if hold:
+                    z = max(hold, key=lambda z: z["hi"]) if d == 1 else min(hold, key=lambda z: z["lo"])
+                    s += f" · {'buy' if d == 1 else 'sell'} OB {_fmt(z['lo'])}–{_fmt(z['hi'])} holds {'below' if d == 1 else 'above'}"
         rows.append(dict(tf=tf, trend=1 if st["trend"] == "bullish" else -1,
                          ct=st["ctDir"] if st["ctPhase"] == 3 and st["ctDir"] else 0))
         lines.append(s)
