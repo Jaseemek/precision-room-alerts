@@ -716,11 +716,13 @@ def main():
     sent = 0
     # nothing new since the last check (no 5m candle has closed): just answer messages from the last picture
     latest_close = int(time.time() * 1000) // 300000 * 300000
-    if state.get("5m", 0) >= latest_close:
+    # Dec 20: market closed (weekend): no candle can come, so don't spend the feed's daily requests waiting for one
+    closed = not market_open(latest_close - 300000) and not os.environ.get("FORCE_RUN")
+    if state.get("5m", 0) >= latest_close or closed:
         answer_messages(state, state.get("view"))
         with open(state_file, "w") as f:
             json.dump(state, f)
-        print("no new candle; messages answered")
+        print("market closed; messages answered" if closed else "no new candle; messages answered")
         return
     # what was already sent lives with the reply helper too, so a repeated or overlapping run never sends twice
     remote = helper("/state") if not os.environ.get("DRY_RUN") else None
@@ -735,7 +737,17 @@ def main():
     cards.apply_user((remote or {}).get("user"))
     ct_sent = state.get("ct_sent", [])
     print("price feed:", source())
-    c5 = fetch_5m(week_start(2))
+    try:
+        c5 = fetch_5m(week_start(2))
+    except urllib.error.HTTPError as e:
+        if e.code != 429:
+            raise
+        # the free plan's requests ran out: answer messages from the last picture and try again next run
+        print("price feed rate-limited (429); messages answered from the last picture")
+        answer_messages(state, state.get("view"))
+        with open(state_file, "w") as f:
+            json.dump(state, f)
+        return
     # the server wakes up just after each 5m candle closes; if the data source hasn't published it yet, wait a little
     expected = int(time.time() * 1000) // 300000 * 300000
     for _ in range(3):
