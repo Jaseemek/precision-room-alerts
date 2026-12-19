@@ -22,6 +22,7 @@ from engine import Context, Candle, Engine, Settings, topdown, brief
 from cards import Cards, tg
 import watch
 import obob
+import fvg
 
 SYMBOL = "XAUUSD"
 # timeframe -> minutes. Every timeframe is built from the same 5m candles, so one data request per run is enough.
@@ -268,6 +269,17 @@ def ct_hold(ctx, tf, d, t, price):
     return (lines, lvl) if lines else None
 
 
+GAPS = []   # this run's FVGs (fvg.py), set in main
+
+
+def _fvg_line(t, price):
+    try:
+        s = fvg.sides(GAPS, t, price, fmt, hhmm)
+        return "\n" + s if s else ""
+    except Exception:
+        return ""
+
+
 def message(tf, ev, hold=None):
     side = "BUY" if ev.d == 1 else "SELL"
     up = ev.d == 1
@@ -278,7 +290,8 @@ def message(tf, ev, hold=None):
                 + (f"Counter {side.lower()}s (1:2) are allowed until the next DB / DF. I'll send the setups." if not hold else
                    f"⚠️ But respect the trend: {side.lower()}ing straight from an order flow / OB is risky while\n"
                    + "\n".join(hold[0]) + "\n"
-                   f"{side.capitalize()}s only once price is {'above' if up else 'below'} {fmt(hold[1])}: wait for that break."))
+                   f"{side.capitalize()}s only once price is {'above' if up else 'below'} {fmt(hold[1])}: wait for that break.")
+                + _fvg_line(ev.close_t, ev.entry))
     if ev.what == "watch":
         w = ev.why or {}
         lines = [f"👀 {side} · {tf} OB forming · {hhmm(ev.close_t)}" + (" (counter-trend)" if ev.counter else ""),
@@ -750,6 +763,12 @@ def main():
         runs.append((tf, eng, events, candles[-1].t + minutes * 60000))
     # rulebook 9: the bias, read top-down from every timeframe, before any alert goes out
     ctx = Context(engines, c5) if c5 else None
+    global GAPS
+    try:
+        GAPS = fvg.find(c5) if c5 else []
+    except Exception as e:
+        print("FVGs skipped:", e)
+        GAPS = []
     px = {k.t + 300000: k.c for k in c5}   # 5m close at each close time: where price was when an event fired
     for tf, eng, events, last_close in runs:
         seen = state.get(tf)
@@ -839,6 +858,10 @@ def main():
                              [c for c in cards.cards.values() if c["stage"] == "entry"])
         except Exception as e:   # the read must never stop the alerts
             print("OB-from-OB read skipped:", e)
+        try:   # trader video Dec 19: a failed OB and the open FVG on its side
+            sent += fvg.run(c5, ctx.zones if ctx else [], state, send_all, fmt, hhmm, GAPS)
+        except Exception as e:
+            print("FVG read skipped:", e)
         ct_sent = [k for k in ct_sent if k.startswith("m|")][-60:] + [k for k in ct_sent if not k.startswith("m|")][-80:]
         state["cards"], state["ct_sent"] = cards.cards, ct_sent
         state["rev"] = state.get("rev", 0) + 1
