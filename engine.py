@@ -410,6 +410,8 @@ TAKE_AFTER_BOS = 1     # Dec 16 (trader): a newer OB takes over only once the ol
 OF_EXT = 1             # Nov 11: the A -> B move must first take an earlier low / high (external liquidity)
 OF_WEAK = 1            # Nov 11: also need weak (no-strength) liquidity beyond B (1 any, 2 the nearest)
 OF_FVG_FILL = 2        # Nov 11 (trader): an order flow whose C filled the move's FVG is not rule 3.9 liquidity (on, Dec 16)
+MAIN_LATE = False      # Dec 20 (trader, 1H Dec 19 10:30 sell OB): same for the traded OB: a BOS before the strong break
+                       # counts once the move breaks the strong level, before the IDM; the IDM is that BOS's correction
 INFO_LATE = True       # Dec 19: a wall scout whose BOS came before the strong break counts once the move breaks it
 INFO_OB = True         # rule 9.7 (Dec 19): record every OB at its BOS (independent scouts), not only the one the main OB follows
 GUARD_EXT_FVG = True   # rule 8.7b (Dec 16, trader): filling the extreme OB's FVG (OB held) ends the counter guard
@@ -590,7 +592,7 @@ class Engine:
                 s.corrLow, s.corrBar = l, i
                 s._legOn = False
         elif s.state == 2:
-            if c > s.moveHi and self.s.ob_strong and not s.strong and getattr(s, "_info", False) and INFO_LATE:
+            if c > s.moveHi and self.s.ob_strong and not s.strong and (MAIN_LATE or (getattr(s, "_info", False) and INFO_LATE)):
                 # Dec 19 (wall scouts only): the BOS came before the move broke the previous high; it counts once the
                 # move breaks it, before the IDM (1H Dec 17: BOS 04:30 close 3,661.20, strong level 3,670.65 broken 07:30)
                 self._ob_bos(s, d, i, h, False)
@@ -628,7 +630,11 @@ class Engine:
         if s.state == 3 and not s._bosNow:
             if h > s.moveHi:
                 s.moveHi, s.moveBar = h, i
-            if l < s.recLow:
+            if getattr(s, "_weakBos", False) and not s.strong and l < s.recLow and not getattr(s, "_info", False):
+                s.state = 0   # MAIN_LATE: the IDM went before the move broke the strong level: only liquidity
+            elif getattr(s, "_weakBos", False) and not s.strong:
+                pass
+            elif l < s.recLow:
                 if trendOk:
                     s.state = 4
                     s.validNow = True
@@ -1574,7 +1580,15 @@ class Context:
                 continue
             seen.add(k)
             out.append(z)
-        return out
+        # Dec 20 (trader, 1H Dec 19): an OB whose top (sell) / bottom (buy) sits inside an older OB of the same side that
+        # still holds, and that reaches past it on the other side, is that OB's correction: its IDM, not a second OB
+        def idm_of(z, o):
+            if o is z or o["tf"] != z["tf"] or o["t"] > z["t"]:
+                return False
+            if d == -1:
+                return o["lo"] < z["hi"] < o["hi"] and z["lo"] < o["lo"]
+            return o["lo"] < z["lo"] < o["hi"] and z["hi"] > o["hi"]
+        return [z for z in out if not any(idm_of(z, o) for o in out)]
 
     def ob_block(self, tf, d, t, counter=False):
         w = self.ob_wall(tf, d, t)
