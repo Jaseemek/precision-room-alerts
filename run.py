@@ -281,6 +281,21 @@ def _fvg_line(t, price):
         return ""
 
 
+def counter_wait(tf, ev, why):
+    """Dec 20 (trader): a counter OB / order flow under a zone that still stands (8.5 / 9.7) is shown, not dropped:
+    not a trade yet, and why."""
+    side, up = ("BUY" if ev.d == 1 else "SELL"), ev.d == 1
+    w = ev.why or {}
+    kind = "OB" if ev.kind == "order block" else "order flow"
+    if ev.kind == "order block":
+        lvl = f"OB {fmt(w.get('zone_lo', ev.entry))}–{fmt(w.get('zone_hi', ev.sl))}"
+    else:
+        lvl = f"B {fmt(w.get('b', ev.entry))} · C {fmt(w.get('c', ev.sl))}"
+    return (f"⏳ {tf} counter {side} {kind} · {hhmm(ev.close_t)} (waiting)\n{lvl}\n"
+            f"Not a trade yet: {why}\n"
+            f"Respect the trend: don't take it until that zone breaks.")
+
+
 def message(tf, ev, hold=None):
     side = "BUY" if ev.d == 1 else "SELL"
     up = ev.d == 1
@@ -801,6 +816,11 @@ def main():
                     # an OB with its BOS, announced before price mitigates it (trader, Dec 14)
                     k = f"w|{tf}|{ev.d}|{ev.entry:.2f}"
                     blk = ctx.block(tf, ev.d, ev.close_t, ev.counter, px.get(ev.close_t)) if ctx else None
+                    cw = f"cw|{tf}|{ev.kind}|{ev.d}|{ev.entry:.2f}"   # one note per setup (watch or ready)
+                    if blk and ev.counter and tf in ("15m", "1H") and blk[0] in ("8.5", "9.7") and cw not in ct_sent:
+                        ct_sent.append(cw)
+                        send(counter_wait(tf, ev, blk[1]))
+                        sent += 1
                     if k not in ct_sent and not blk and (ev.why.get("htfOk", True) or ev.counter):
                         ct_sent.append(k)
                         if ctx and tf in ("5m", "15m", "1H"):
@@ -819,6 +839,12 @@ def main():
                     blk = ctx.block(tf, ev.d, ev.close_t, ev.counter, px.get(ev.close_t)) if ctx else None   # rulebook 8.5 / 9
                     if blk:
                         cards.block(tf, ev, blk[1])
+                        k = f"cw|{tf}|{ev.kind}|{ev.d}|{ev.entry:.2f}"
+                        if (ev.counter and ev.what == "ready" and tf in ("15m", "1H") and blk[0] in ("8.5", "9.7")
+                                and k not in ct_sent):
+                            ct_sent.append(k)
+                            send(counter_wait(tf, ev, blk[1]))
+                            sent += 1
                     else:
                         if ctx and tf in ("5m", "15m", "1H"):
                             ev.why = dict(ev.why or {}, ctx=ctx.bias(ev.close_t, px.get(ev.close_t)))
